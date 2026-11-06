@@ -4498,7 +4498,9 @@ function M.handle_response(json_str, st, cfg)
 					-- config -- a fresh device's first-ever system_cfg (and
 					-- every steady-state reaffirmation) also carries
 					-- dhcpc.1.status=enabled, but real hardware already runs
-					-- its own DHCP client continuously; flushing+re-leasing
+					-- its own DHCP client continuously (netconfig.apply_dhcp
+					-- hands lan back to netifd's, or on a board with no UCI
+					-- lan, flushes+re-leases by hand); flushing+re-leasing
 					-- on every "still DHCP" push is needless and, worse,
 					-- destructive wherever no DHCP server actually exists to
 					-- grant a new lease (confirmed live: this validation
@@ -6018,19 +6020,21 @@ end
 
 -- Reapply a controller-pushed static IP at startup.
 --
--- A static IP is live kernel state, not UCI: netconfig.apply_static() is
--- `ip addr`/`ip route` only, so the address is gone after a reboot and netifd
--- brings the interface back up on whatever the board's own config says. The
--- controller does not re-push it either -- cfgversion is persisted, so it
--- matches on the first inform and the reply is a noop carrying no system_cfg
--- at all. Without this the device silently returns to DHCP (or to no address)
--- while the controller's IP Settings page goes on showing the static one it
--- assigned. Mirrors the blocked-client and LED reconciliation in M.run.
+-- netconfig.apply_static() writes `proto=static` on the lan interface when the
+-- board has one (as a genuine AP persists its address), so the address already
+-- survives a reboot and this call is a read-and-compare that writes nothing.
+-- On a board with no UCI `lan` it falls back to live `ip addr` state, which a
+-- reboot discards; there this is what puts it back. The controller does not
+-- re-push either way -- cfgversion is persisted, so it matches on the first
+-- inform and the reply is a noop carrying no system_cfg at all. Without this
+-- the device silently returns to DHCP (or to no address) while the controller's
+-- IP Settings page goes on showing the static one it assigned. Mirrors the
+-- blocked-client and LED reconciliation in M.run.
 --
 -- Only ip_mode == "static" acts. On "dhcp", and when IP Settings was never
--- pushed at all, the board's own boot config is already right, and flushing
--- the interface to re-lease would be exactly the destructive no-op that the
--- steady-state DHCP push is guarded against (see handle_response).
+-- pushed at all, the board's own boot config is already right, and re-leasing
+-- would be exactly the destructive no-op that the steady-state DHCP push is
+-- guarded against (see handle_response).
 function M._reapply_static_ip(st, cfg)
 	if not st or st.ip_mode ~= "static" or not st.static_ip then return false end
 	local iface = cfg and cfg.net and cfg.net.lan_cpueth

@@ -14,6 +14,41 @@ local function with_capture(fn)
 	netconfig._exec = orig
 end
 
+-- Minimal in-memory UCI cursor: one `network` package, sections by name.
+local function mock_uci(lan)
+	local secs = {}
+	if lan then
+		lan[".name"], lan[".type"] = "lan", "interface"
+		secs.lan = lan
+	end
+	local commits = 0
+	local cursor = {}
+	function cursor:foreach(config, stype, fn)
+		for _, s in pairs(secs) do
+			if s[".type"] == stype then fn(s) end
+		end
+	end
+	function cursor:set(config, section, opt, val)
+		if not section:match("^[%w_]+$") then error("bad section name " .. section) end
+		secs[section][opt] = val
+	end
+	function cursor:delete(config, section, opt) secs[section][opt] = nil end
+	function cursor:commit() commits = commits + 1 end
+	return {mock = {cursor = function() return cursor end}, secs = secs,
+		commits = function() return commits end}
+end
+
+local function with_uci(lan, fn)
+	local m = mock_uci(lan)
+	local orig_uci, orig_exec = netconfig._uci, netconfig._exec
+	local cmds = {}
+	netconfig._uci = m.mock
+	netconfig._exec = function(c) cmds[#cmds + 1] = c; return true end
+	local ok, err = pcall(fn, m, cmds)
+	netconfig._uci, netconfig._exec = orig_uci, orig_exec
+	if not ok then error(err, 0) end
+end
+
 return {
 	{
 		name = "netconfig: netmask_to_prefix converts common netmasks",
@@ -174,6 +209,102 @@ return {
 				"a well-formed push still applies")
 			assert_true(#cmds > 0, "and does run")
 			netconfig._exec = orig
+		end
+	},
+	{
+		name = "netconfig: static push on a dhcp lan sets proto=static in UCI and reloads, no ip commands",
+		fn = function()
+			with_uci({proto = "dhcp"}, function(m, cmds)
+				assert_true(netconfig.apply_static("eth0", "192.0.2.50", "255.255.255.0",
+					"192.0.2.1", {"192.0.2.1", "192.0.2.2"}), "applied")
+				local lan = m.secs.lan
+				assert_eq(lan.proto, "static", "proto flipped, so netifd stops its DHCP client")
+				assert_eq(lan.ipaddr, "192.0.2.50", "address")
+				assert_eq(lan.netmask, "255.255.255.0", "netmask")
+				assert_eq(lan.gateway, "192.0.2.1", "gateway")
+				assert_eq(#lan.dns, 2, "both nameservers as a list")
+				assert_eq(m.commits(), 1, "one commit")
+				assert_eq(#cmds, 1, "exactly one command")
+				assert_contains(cmds[1], "/etc/init.d/network reload", "netifd re-reads the config")
+			end)
+		end
+	},
+	{
+		name = "netconfig: a static push that matches UCI writes, commits and reloads nothing",
+		fn = function()
+			with_uci({proto = "static", ipaddr = "192.0.2.50", netmask = "255.255.255.0",
+					gateway = "192.0.2.1", dns = {"192.0.2.1"}}, function(m, cmds)
+				assert_true(netconfig.apply_static("eth0", "192.0.2.50", "255.255.255.0",
+					"192.0.2.1", {"192.0.2.1"}), "still reports applied")
+				assert_eq(m.commits(), 0, "no flash write")
+				assert_eq(#cmds, 0, "no reload")
+			end)
+		end
+	},
+	{
+		name = "netconfig: a changed static push rewrites UCI once; a missing gateway or dns is removed",
+		fn = function()
+			with_uci({proto = "static", ipaddr = "192.0.2.50", netmask = "255.255.255.0",
+					gateway = "192.0.2.1", dns = {"192.0.2.1"}}, function(m, cmds)
+				netconfig.apply_static("eth0", "192.0.2.60", "255.255.255.0", nil, nil)
+				assert_eq(m.secs.lan.ipaddr, "192.0.2.60", "new address")
+				assert_nil(m.secs.lan.gateway, "gateway option removed, not left stale")
+				assert_nil(m.secs.lan.dns, "dns option removed")
+				assert_eq(m.commits(), 1, "one commit")
+				assert_eq(#cmds, 1, "one reload")
+			end)
+		end
+	},
+	{
+		name = "netconfig: a CIDR ipaddr in UCI is rewritten to address plus netmask",
+		fn = function()
+			with_uci({proto = "static", ipaddr = "192.0.2.50/24"}, function(m)
+				netconfig.apply_static("eth0", "192.0.2.50", "255.255.255.0", nil, nil)
+				assert_eq(m.secs.lan.ipaddr, "192.0.2.50", "plain address")
+				assert_eq(m.secs.lan.netmask, "255.255.255.0", "netmask option")
+				assert_eq(m.commits(), 1, "rewritten")
+			end)
+		end
+	},
+	{
+		name = "netconfig: UCI path is refused for a lan that is neither dhcp nor static, or absent: falls back to ip",
+		fn = function()
+			for _, lan in ipairs({{proto = "pppoe"}, false}) do
+				with_uci(lan or nil, function(m, cmds)
+					assert_true(netconfig.apply_static("eth0", "192.0.2.50", "255.255.255.0", "192.0.2.1"),
+						"applied live")
+					assert_contains(cmds[1], "ip addr flush dev eth0", "live path")
+					assert_eq(m.commits(), 0, "UCI untouched")
+				end)
+			end
+		end
+	},
+	{
+		name = "netconfig: revert to dhcp restores proto=dhcp, drops the static options, reloads once",
+		fn = function()
+			with_uci({proto = "static", ipaddr = "192.0.2.50", netmask = "255.255.255.0",
+					gateway = "192.0.2.1", dns = {"192.0.2.1"}}, function(m, cmds)
+				assert_true(netconfig.apply_dhcp("eth0"), "applied")
+				local lan = m.secs.lan
+				assert_eq(lan.proto, "dhcp", "netifd starts its DHCP client again")
+				assert_nil(lan.ipaddr, "address gone")
+				assert_nil(lan.netmask, "netmask gone")
+				assert_nil(lan.gateway, "gateway gone")
+				assert_nil(lan.dns, "dns gone")
+				assert_eq(m.commits(), 1, "one commit")
+				assert_eq(#cmds, 1, "one command")
+				assert_contains(cmds[1], "/etc/init.d/network reload", "reload, not a one-shot udhcpc")
+			end)
+		end
+	},
+	{
+		name = "netconfig: dhcp push on a lan that is already dhcp writes nothing",
+		fn = function()
+			with_uci({proto = "dhcp"}, function(m, cmds)
+				assert_true(netconfig.apply_dhcp("eth0"), "ok")
+				assert_eq(m.commits(), 0, "no commit")
+				assert_eq(#cmds, 0, "no command")
+			end)
 		end
 	},
 }

@@ -1586,6 +1586,12 @@ i.e. when genuinely reverting openUF's own prior static push; first contact and 
 reaffirmations are a no-op, matching how real hardware's continuously-running DHCP client
 needs no manual re-invocation.
 
+**What the AP does with it** (firmware-confirmed for BZ2 4.3.28 and U7LR 6.8.2: `ubntbox`'s
+config-apply script and `syswrapper.sh`): a missing `dhcpc.1` makes it `killall udhcpc` and
+remove the `udhcpc ... respawn` line from `/etc/inittab`; a present one re-adds that line
+(`-V ubnt -A 10 -h <hostname>`). openUF does the same through netifd: `proto=static`/`dhcp` on
+the UCI `lan` interface.
+
 ### `switch.*` — per-port VLAN
 
 Appears only once the device declares switch capability. **The device is sent a complete,
