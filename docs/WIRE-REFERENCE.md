@@ -2126,7 +2126,7 @@ switch ASIC is, fittingly, exactly what this is.
 | `disabled`, `builtin_antenna`, `builtin_ant_gain`, `max_txpower` | |
 | `nss`, `is_11ac`, `is_11ax`, `is_11be`, `has_dfs`, `has_fccdfs`, `has_ht160`, `has_eht240`, `has_eht320` | Read directly off each entry by `PGOcbDWlbnYQdFW`'s `copyAttrsIfPresent`, **independent of `radio_caps`**. Derived by `sysinfo.radio_caps()` from `iw phy phyN info`. `has_dfs` also gates the pushed `dfs-reset` cron job. |
 | **`radio_caps`** | A separate **integer bitmask**, not `nss`. See below. |
-| **`radio_caps2`** | `0x3` on an SAE-capable radio (`0x1` WPA3, `0x2` FT with WPA3), `0` otherwise, plus `0x8` (Enhanced Open) where hostapd has OWE. |
+| **`radio_caps2`** | `0x3` on an SAE-capable radio (`0x1` WPA3, `0x2` FT with WPA3), `0` otherwise, plus `0x8` (Enhanced Open) where hostapd has OWE. Sent for every radio, with or without a live interface, as stock `mcad` does (firmware-confirmed for U7LR 6.8.2): the first push after adoption or a Forget is built while no SSID is up. |
 | `min_rssi`, `min_rssi_enabled` | `min_rssi` is **dBm** on the wire (the raw `stamgr` value − 95, the controller's own encoding) |
 | **`athstats`** | Nested `{cu_total, cu_self_rx, cu_self_tx, cu_interf, satisfaction}`, plus `ast_txto`/`ast_cst` on ath9k radios. See below and ["Possible interference"](#possible-interference-athstatsast_txto--ast_cst). |
 

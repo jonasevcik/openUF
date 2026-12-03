@@ -2220,6 +2220,36 @@ return {
 		end
 	},
 	{
+		name = "inform json: radio_caps2 is reported for a radio with no live interface",
+		fn = function()
+			-- A fresh install (OpenWrt's default SSIDs are disabled) or a
+			-- Forget leaves no interface on any radio, and that is exactly
+			-- when the controller builds its first config. Gated on a live
+			-- interface, radio_caps2 was missing then, and the first push
+			-- came down WPA2-only and without Enhanced Open. Stock mcad sends
+			-- it for every board radio whatever the VAPs are doing.
+			local prev = inform._sysinfo._sae_supported_cache
+			local prev_owe = inform._sysinfo._owe_supported_cache
+			inform._sysinfo._sae_supported_cache = true
+			inform._sysinfo._owe_supported_cache = true
+			inject_sysinfo(false, false, false, true)
+			inject_ucihelper()
+			inform._ucihelper.get_ifname_for_radio = function() return nil end
+			local d = cjson.decode(inform.build_json({
+				authkey = state.DEFAULT_KEY, adopted = false, cfgversion = "",
+				inform_url = "http://10.0.0.1:8080/inform", mac = "aa:bb:cc:dd:ee:ff",
+				ip = "192.168.1.100", hostname = "testap",
+			}, nil, ufhw))
+			assert_eq(#d.radio_table > 0, true, "fixture produced radios")
+			for _, r in ipairs(d.radio_table) do
+				assert_eq(r.radio_caps2, 0xB, "SAE + OWE bits without a live interface")
+				assert_eq(r.wpa3_supported, true, "wpa3_supported without a live interface")
+			end
+			inform._sysinfo._sae_supported_cache = prev
+			inform._sysinfo._owe_supported_cache = prev_owe
+		end
+	},
+	{
 		name = "inform json: a sibling openUF AP's BSS is tagged is_unifi + serialno",
 		fn = function()
 			-- The controller (10.6.101, com.ubnt.service.aS.rhAW) never checks
