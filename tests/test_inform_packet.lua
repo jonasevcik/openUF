@@ -344,6 +344,90 @@ return {
 		end
 	},
 	{
+		name = "inform packet: parse refuses another version and a payload of the wrong size",
+		fn = function()
+			-- The firmware's data_decrypt checks (U7LR 6.8.2): the version,
+			-- and a payload exactly as long as the header says. A longer body
+			-- used to be cut to the header's length and taken.
+			local st = sample_state()
+			local pkt = inform.build_packet('{"_type":"noop"}', st)
+			assert_eq(inform.parse_packet(pkt, st), '{"_type":"noop"}', "the packet as built parses")
+			local v2 = pkt:sub(1, 4) .. string.char(0, 0, 0, 2) .. pkt:sub(9)
+			local ok, err = pcall(inform.parse_packet, v2, st)
+			assert_false(ok, "version 2 raises")
+			assert_true(tostring(err):find("version 2", 1, true) ~= nil, "and says why: " .. tostring(err))
+			ok, err = pcall(inform.parse_packet, pkt .. "x", st)
+			assert_false(ok, "one byte past the header's length raises")
+			assert_true(tostring(err):find("the header says", 1, true) ~= nil, "and says why: " .. tostring(err))
+			ok = pcall(inform.parse_packet, pkt:sub(1, -2), st)
+			assert_false(ok, "one byte short raises")
+		end
+	},
+	{
+		name = "inform packet: the answer must come in the mode the inform went out in",
+		fn = function()
+			-- A stand-in GCM backend (the dev box and CI have none): the tag is
+			-- 16 bytes of "T", the ciphertext the plaintext.
+			local real = inform._crypto
+			local fake = setmetatable({
+				gcm_available = function() return true end,
+				aes_gcm_encrypt = function(_, _, pt) return pt, string.rep("T", 16) end,
+				aes_gcm_decrypt = function(_, _, ct, tag)
+					assert(tag == string.rep("T", 16), "bad tag")
+					return ct
+				end,
+			}, {__index = real})
+			inform._crypto = fake
+			local ok, err = pcall(function()
+				local json = '{"_type":"noop"}'
+				local gst = sample_state({use_gcm = true})
+				local cst = sample_state({use_gcm = false})
+				local gpkt = inform.build_packet(json, gst)
+				local cpkt = inform.build_packet(json, cst)
+				assert_eq(inform.parse_packet(gpkt, gst), json, "GCM answer to a GCM inform")
+				assert_eq(inform.parse_packet(cpkt, cst), json, "CBC answer to a CBC inform")
+				local ok1, e1 = pcall(inform.parse_packet, cpkt, gst)
+				assert_false(ok1, "a CBC answer while GCM is on is refused")
+				assert_true(tostring(e1):find("CBC response to a GCM inform", 1, true) ~= nil, tostring(e1))
+				local ok2, e2 = pcall(inform.parse_packet, gpkt, cst)
+				assert_false(ok2, "a GCM answer while GCM is off is refused")
+				assert_true(tostring(e2):find("GCM response to a CBC inform", 1, true) ~= nil, tostring(e2))
+				-- use_aes_gcm on but no backend: the inform went out CBC, so
+				-- CBC is the right answer.
+				fake.gcm_available = function() return false end
+				assert_eq(inform.parse_packet(cpkt, gst), json, "no backend: CBC both ways")
+				fake.gcm_available = function() return true end
+				-- A GCM payload shorter than its tag.
+				local short = gpkt:sub(1, 36) .. string.char(0, 0, 0, 15) .. gpkt:sub(41, 55)
+				local ok3, e3 = pcall(inform.parse_packet, short, gst)
+				assert_false(ok3, "a GCM payload under 16 bytes raises")
+				assert_true(tostring(e3):find("no room for its tag", 1, true) ~= nil, tostring(e3))
+			end)
+			inform._crypto = real
+			if not ok then error(err, 0) end
+		end
+	},
+	{
+		name = "inform packet: a name that is not a netdev name, or not a MAC, never reaches a shell",
+		fn = function()
+			local orig_popen = io.popen
+			local ran = {}
+			io.popen = function(cmd) ran[#ran + 1] = cmd; return nil end
+			local ok, err = pcall(function()
+				local ufuci = {_popen = function(cmd) ran[#ran + 1] = cmd; return "" end}
+				assert_false(inform._station_on("wlan0;reboot", "00:00:5e:00:53:01"), "station: bad ifname")
+				assert_false(inform._station_on("wlan0", "00:00:5e:00:53:01 x"), "station: bad mac")
+				assert_false(inform._force_scan(ufuci, "-h", "test"), "scan: option-like ifname")
+				local r, why = inform._dfs_reset_radio({channel = "100"}, "x`id`")
+				assert_nil(r, "dfs-reset: bad ifname")
+				assert_eq(why, "not an interface name", "and says why")
+			end)
+			io.popen = orig_popen
+			if not ok then error(err, 0) end
+			assert_eq(#ran, 0, "no command ran: " .. table.concat(ran, " | "))
+		end
+	},
+	{
 		name = "inform packet: different authkeys produce different ciphertext",
 		fn = function()
 			-- The IV must be pinned via inform's OWN crypto instance
@@ -386,6 +470,26 @@ return {
 			local resp = '{"_type":"setparam","mgmt_cfg":"inform_url=http://1.2.3.4:8080/inform\\nuse_aes_gcm=false\\ncfgversion=2\\n"}'
 			inform.handle_response(resp, st)
 			assert_contains(st.inform_url, "1.2.3.4", "inform_url updated from inform_url")
+		end
+	},
+	{
+		name = "inform packet: a setparam inform_url that is not http(s) is refused and logged",
+		fn = function()
+			-- Taken, it would end the inform loop for good: the working URL is
+			-- gone and nothing can post to the new one.
+			local st = sample_state()
+			local orig_url = st.inform_url
+			for _, bad in ipairs({"ftp://192.0.2.4/inform", "192.0.2.4:8080/inform",
+			                      "http://", "stun://192.0.2.4:3478/"}) do
+				local out = with_stderr(function()
+					inform.handle_response('{"_type":"setparam","mgmt_cfg":"inform_url='
+						.. bad .. '\\n"}', st)
+				end)
+				assert_eq(st.inform_url, orig_url, bad .. " leaves the URL alone")
+				assert_true(out:find("refusing inform_url", 1, true) ~= nil, bad .. " is logged")
+			end
+			inform.handle_response('{"_type":"setparam","mgmt_cfg":"inform_url=https://192.0.2.4:8443/inform\\n"}', st)
+			assert_eq(st.inform_url, "https://192.0.2.4:8443/inform", "https is taken")
 		end
 	},
 	{

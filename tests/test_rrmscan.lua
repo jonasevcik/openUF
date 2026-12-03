@@ -741,6 +741,15 @@ return {
 				-- 255 means every channel in the operating class; a single
 				-- channel would report only what the radio already knows.
 				assert_true(c:find('"channel":255', 1, true) ~= nil, "sweeps all channels")
+				-- Both go into a command line, the MAC inside its JSON.
+				local n = #cmds
+				assert_false(rrmscan.request("phy1-ap0", '00:00:5e:00:53:10","x":"'), "bad mac")
+				assert_false(rrmscan.request("phy1-ap0 x", "00:00:5e:00:53:10"), "bad ifname")
+				assert_eq(#cmds, n, "and runs nothing")
+			end)
+			with_popen("", function(seen)
+				assert_eq(#rrmscan.capable_stations("-x"), 0, "an option-like ifname lists nothing")
+				assert_eq(#seen, 0, "without asking hostapd")
 			end)
 		end
 	},

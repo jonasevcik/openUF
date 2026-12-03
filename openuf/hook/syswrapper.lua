@@ -19,6 +19,24 @@
 
 local state
 
+-- This hook runs from wherever the controller's SSH session lands, so
+-- nothing is looked up relative to that directory: Lua's own search paths
+-- start with "./" (OpenWrt 25.12), which would let a cjson.lua or cjson.so
+-- there be loaded by state.lua's require.
+local function strip_cwd(path)
+	local keep = {}
+	for p in (path or ""):gmatch("[^;]+") do
+		if p:sub(1, 2) ~= "./" then keep[#keep + 1] = p end
+	end
+	return table.concat(keep, ";")
+end
+
+-- state.lua lives one level above this script (hook/..): /opt/openuf/ when
+-- run as /opt/openuf/hook/syswrapper.lua, openuf/ when the tests dofile
+-- openuf/hook/syswrapper.lua. A script run some other way falls back to the
+-- install path.
+local OWN_DIR = (debug.getinfo(1, "S").source or ""):match("^@(.-)hook/[^/]*$")
+
 -- conf.lua's state_file option, read as TEXT from the conf.lua next to the
 -- state.lua that was found. conf.lua cannot simply be dofile()d from here: it
 -- dofile()s its modelmap by a path relative to /opt/openuf, and this hook runs
@@ -44,8 +62,8 @@ local function conf_state_file(dir) return conf_string(dir, "state_file") end
 -- Allow the state module path to be injected for testing
 local function load_state()
 	if state then return state end
-	-- Try relative paths: called from openuf/ dir or from an absolute install path
-	local paths = {"state.lua", "openuf/state.lua", "/opt/openuf/state.lua"}
+	local paths = {"/opt/openuf/state.lua"}
+	if OWN_DIR then table.insert(paths, 1, OWN_DIR .. "state.lua") end
 	for _, p in ipairs(paths) do
 		local f = io.open(p, "r")
 		if f then
@@ -272,6 +290,8 @@ end
 -- When executed as a script, arg[1..] are the command-line arguments.
 -- When required/dofile'd in tests, SYSWRAPPER_TEST_MODE must be set.
 if not SYSWRAPPER_TEST_MODE then
+	package.path = strip_cwd(package.path)
+	package.cpath = strip_cwd(package.cpath)
 	main(arg or {})
 end
 
@@ -293,4 +313,6 @@ return {
 	_set_state = function(s) state = s end,
 	_conf_state_file = conf_state_file,
 	_conf_string = conf_string,
+	_strip_cwd = strip_cwd,
+	_own_dir = OWN_DIR,
 }

@@ -25,11 +25,21 @@ implementation and fxkr/unifi-protocol-reverse-engineering's documentation. `PKT
 is 1; the GCM AAD is the 40-byte header. `mgmt_cfg` is a newline-delimited `key=value`
 **string**, not JSON.
 
-**A response without flag `0x01` is refused.** The controller encrypts its answer to an
-encrypted inform, and the AP firmware does the same ("only support encrypted data", BZ2 4.3.28
-`mcad`, beside its TNBU header checks). Taking an unflagged packet would let anyone on the
-plain-HTTP path push a `setparam` without the key; `parse_packet` raises and the tick waits
-its normal interval.
+**`parse_packet` refuses a response the firmware would refuse** (`mcad` `data_decrypt`, BZ2
+4.3.28 and U7LR 6.8.2); the tick then waits its normal interval:
+
+| Check | Firmware log |
+|---|---|
+| version other than 1 | `Invalid packet version, dropping` |
+| payload longer or shorter than the header's length | `data size doesn't match` |
+| flag `0x01` missing | `only support encrypted data` |
+| CBC while `use_aes_gcm` is on | `only support gcm encrypted data` |
+| GCM while it is off | `gcm encrypted data found, but not currently enabled` |
+| GCM payload under the 16-byte tag | (openUF's own; the firmware leaves it to the cipher) |
+
+"On" means the inform went out GCM: `use_gcm` and a GCM backend, so a host without one still
+takes CBC. Taking an unflagged packet would let anyone on the plain-HTTP path push a
+`setparam` without the key; a CBC answer to a GCM inform is a downgrade nobody asked for.
 
 **A response is bounded at 1 MiB**, both as read off the socket and as decompressed
 (`inform.HTTP_MAX_RESPONSE`, `inflate.MAX_OUTPUT`); anything larger is a failed inform. A full
@@ -111,7 +121,10 @@ in `state.json`. Two things real hardware needs:
 
 `mgmt_url` is the **web UI deep link** (`https://host:8443/manage/site/default`), not an
 alias for `inform_url`. Treating them as one makes the device overwrite its working inform
-endpoint on the first post-adopt `setparam` and disappear permanently.
+endpoint on the first post-adopt `setparam` and disappear permanently. For the same reason
+a `setparam` `inform_url` that is not `http(s)://<host>…` is refused and logged, as
+`set-inform` refuses one; the firmware shows no such check (its `url_parse` knows only
+http and https), so this is openUF's own.
 
 ### Discovery requests (UDP 10001)
 

@@ -160,8 +160,7 @@ local function disassociate(ifname, mac)
 end
 
 local function safe(ifname, mac, nr)
-	return type(ifname) == "string" and ifname:match("^[%w%-%._]+$")
-		and type(mac) == "string" and mac:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$")
+	return util.valid_ifname(ifname) and util.is_mac(mac)
 		and (nr == nil or (type(nr) == "string" and nr:match("^%x+$")))
 end
 

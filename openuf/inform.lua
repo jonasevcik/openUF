@@ -513,17 +513,22 @@ function M.parse_packet(raw, st)
 		end))
 	end
 
-	-- pkt_version = parse_uint32_be(raw, 5)  -- currently unused
+	-- The firmware's header checks (U7LR 6.8.2 mcad data_decrypt): the
+	-- version, then a payload exactly as long as the header says, in both
+	-- directions ("data size doesn't match").
+	local pkt_version = parse_uint32_be(raw, 5)
+	if pkt_version ~= PKT_VERSION then
+		error("inform: packet version " .. pkt_version .. ", expected " .. PKT_VERSION)
+	end
 	-- mac         = raw:sub(9, 14)            -- currently unused
 	local flags      = parse_uint16_be(raw, 15)
 	local iv         = raw:sub(17, 32)
 	-- data_version = parse_uint32_be(raw, 33) -- currently unused
 	local payload_len = parse_uint32_be(raw, 37)
-	local payload     = raw:sub(41, 40 + payload_len)
-
-	if #payload < payload_len then
-		error("inform: truncated payload")
+	if #raw - 40 ~= payload_len then
+		error("inform: payload is " .. (#raw - 40) .. " bytes, the header says " .. payload_len)
 	end
+	local payload = raw:sub(41)
 
 	-- Decrypt. Every inform openUF sends is encrypted and the controller
 	-- encrypts its answer, as the AP firmware insists on ("only support
@@ -533,8 +538,20 @@ function M.parse_packet(raw, st)
 	if bit.band(flags, FLAG_ENCRYPTED) == 0 then
 		error("inform: refusing an unencrypted response")
 	end
+	-- The answer comes in the mode the inform went out in. Like the
+	-- firmware, which refuses CBC once use_aes_gcm is on ("only support gcm
+	-- encrypted data") and GCM while it is off: a CBC answer to a GCM
+	-- inform is a downgrade nobody asked for.
+	local gcm = bit.band(flags, FLAG_GCM) ~= 0
+	if gcm ~= (st.use_gcm and crypto.gcm_available() and true or false) then
+		error(gcm and "inform: refusing a GCM response to a CBC inform"
+			or "inform: refusing a CBC response to a GCM inform")
+	end
 	local key = st.authkey
-	if bit.band(flags, FLAG_GCM) ~= 0 then
+	if gcm then
+		if payload_len < 16 then
+			error("inform: GCM payload of " .. payload_len .. " bytes has no room for its tag")
+		end
 		-- AAD = full 40-byte packet header (per amd989/unifi-gateway decode_inform)
 		local aad = raw:sub(1, 40)
 		local ct  = payload:sub(1, #payload - 16)
@@ -4444,7 +4461,15 @@ function M.handle_response(json_str, st, cfg)
 						-- the very next routine setparam cycle after adoption,
 						-- breaking the inform loop for good (http-only builds have
 						-- no luasec, so switching to that https URL is fatal).
-						if v ~= "" then st.inform_url = v end
+						-- Only an http(s) URL, as set-inform takes (syswrapper
+						-- is_url): anything else would end the inform loop for
+						-- good, the working URL already overwritten.
+						if v:find("^https?://[^/]") then
+							st.inform_url = v
+						elseif v ~= "" then
+							io.stderr:write("inform: setparam: refusing inform_url "
+								.. ("%q"):format(v) .. ", not an http(s) URL\n")
+						end
 					elseif k == "capability" then
 						-- "notif,notif-assoc-stat" from every 10.x controller:
 						-- the request for per-connection STA_ASSOC_TRACKER
@@ -5580,6 +5605,8 @@ end
 -- The guest's SSID for the portal's ssid=: the only one, or the VAP that
 -- has the station.
 M._station_on = function(ifname, mac)
+	-- Both go into a command line.
+	if not (util.valid_ifname(ifname) and util.is_mac(mac)) then return false end
 	local p = io.popen("iw dev " .. ifname .. " station get " .. mac .. " 2>/dev/null")
 	if not p then return false end
 	local out = p:read("*a") or ""
@@ -5594,7 +5621,7 @@ function M._guest_ssid_for(vaps, mac)
 	end
 	if single then return first end
 	for _, v in ipairs(vaps) do
-		if v.ifname:match("^[%w%-%._]+$") and M._station_on(v.ifname, mac) then return v.ssid end
+		if M._station_on(v.ifname, mac) then return v.ssid end
 	end
 	return first
 end
@@ -6569,6 +6596,7 @@ M.SCAN_REQUEST_WINDOW  = 3600
 -- caller. iw's grammar puts freq, then duration, before the flags and passive
 -- last.
 function M._force_scan(ufuci, ifname, who, opts)
+	if not util.valid_ifname(ifname) then return false end
 	local args = ""
 	if opts and opts.freqs and #opts.freqs > 0 then
 		args = " freq " .. table.concat(opts.freqs, " ")
@@ -6753,6 +6781,7 @@ end
 -- One radio: put it back on `want` if it is somewhere else and allowed to be
 -- there. Returns "moved", or nil plus the reason it was left alone.
 function M._dfs_reset_radio(radio, ifname)
+	if not util.valid_ifname(ifname) then return nil, "not an interface name" end
 	local rrm, si = M._rrmscan, M._sysinfo
 	local want = tonumber(radio.channel)
 	if not want then return nil, "channel is not pinned" end

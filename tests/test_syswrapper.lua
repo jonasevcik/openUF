@@ -43,6 +43,17 @@ return {
 			assert_false(sw.is_hex32("ba86f2bbe107c7c57eb5f26907_5c712"), "underscore")
 		end
 	},
+	{
+		name = "syswrapper: state.lua comes from the hook's own tree, nothing from the working directory",
+		fn = function()
+			-- The hook runs from wherever the controller's SSH session lands;
+			-- a state.lua, cjson.lua or cjson.so there was loaded and run.
+			assert_eq(sw._own_dir, "openuf/", "hook/.. of the script as the tests load it")
+			assert_eq(sw._strip_cwd("./?.lua;/usr/share/lua/?.lua;./?/init.lua;/usr/lib/lua/?.lua"),
+				"/usr/share/lua/?.lua;/usr/lib/lua/?.lua", "every ./ entry dropped, order kept")
+			assert_eq(sw._strip_cwd("./?.so;/usr/lib/lua/?.so"), "/usr/lib/lua/?.so", "cpath too")
+		end
+	},
 	-- ── is_url ────────────────────────────────────────────────────────────
 	{
 		name = "syswrapper: is_url accepts http and https",

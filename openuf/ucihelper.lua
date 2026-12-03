@@ -3005,15 +3005,13 @@ local function owe_transition_ifname(iface)
 	local on = type(iface.config) == "table" and iface.config.owe_transition
 	if not (on == true or on == 1 or on == "1") then return nil end
 	-- Interpolated into a shell command line.
-	if type(iface.ifname) ~= "string" or not iface.ifname:match("^[%w%-%._]+$") then
-		return nil
-	end
+	if not util.valid_ifname(iface.ifname) then return nil end
 	local cjson = get_cjson()
 	if not cjson then return nil end
 	local out = M._popen("ubus call hostapd bss_info '{\"iface\":\"" .. iface.ifname .. "\"}'")
 	local ok, info = pcall(cjson.decode, out or "")
 	local peer = ok and type(info) == "table" and info.owe_transition_ifname
-	if type(peer) == "string" and peer:match("^[%w%-%._]+$") and peer ~= iface.ifname then
+	if util.valid_ifname(peer) and peer ~= iface.ifname then
 		return peer
 	end
 	return nil
@@ -3182,6 +3180,8 @@ end
 -- to reconcile on restart since this is fully re-derived every inform cycle
 -- from live UCI config + sta_table.
 function M.kick_station(ifname, mac)
+	-- Both go into a command line.
+	if not (util.valid_ifname(ifname) and util.is_mac(mac)) then return false end
 	M._run_cmd("hostapd_cli -i " .. ifname .. " deauthenticate " .. mac .. " 2>/dev/null")
 	return true
 end

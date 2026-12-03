@@ -4043,6 +4043,11 @@ Wiphy phy2
 				assert_true(calls[1]:find("-i wlan0", 1, true) ~= nil, "targets the given interface")
 				assert_true(calls[1]:find("deauthenticate aa:bb:cc:dd:ee:ff", 1, true) ~= nil,
 					"deauthenticates the given mac")
+				-- Both go into a command line: nothing else gets that far.
+				assert_false(ucihelper.kick_station("wlan0; reboot", "aa:bb:cc:dd:ee:ff"), "bad ifname")
+				assert_false(ucihelper.kick_station("-i", "aa:bb:cc:dd:ee:ff"), "option-like ifname")
+				assert_false(ucihelper.kick_station("wlan0", "aa:bb:cc:dd:ee:ff;reboot"), "bad mac")
+				assert_eq(#calls, 1, "and runs nothing")
 			end)
 		end
 	},

@@ -79,6 +79,14 @@ return {
 			assert_false(util.valid_ifname(string.rep("a", 16)), "16 do not")
 			assert_false(util.valid_ifname("wlan0 && reboot"), "no shell")
 			assert_false(util.valid_ifname(""), "empty")
+			-- ip/iw/tc/hostapd_cli read a leading "-" as an option.
+			assert_false(util.valid_ifname("-f"), "leading dash")
+			assert_false(util.valid_ifname("--help"), "long option")
+			assert_true(util.valid_ifname("br-lan"), "a dash inside is fine")
+			-- The kernel refuses both; under /sys/class/net they walk out.
+			assert_false(util.valid_ifname("."), "dot")
+			assert_false(util.valid_ifname(".."), "dot dot")
+			assert_true(util.valid_ifname("..a"), "dots with a name are a name")
 		end
 	},
 	{

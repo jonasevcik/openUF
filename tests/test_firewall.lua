@@ -108,6 +108,11 @@ return {
 				assert_contains(cmds[2], "hostapd_cli -i wlan1 deauthenticate aa:bb:cc:dd:ee:01",
 					"deauth on the second radio")
 			end)
+			with_capture(function(cmds)
+				firewall.deauth("aa:bb:cc:dd:ee:01", {"wlan0;reboot", "-v", "wlan1"})
+				assert_eq(#cmds, 1, "a name that is not a netdev name is skipped")
+				assert_contains(cmds[1], "-i wlan1 ", "the good one still goes")
+			end)
 		end
 	},
 	{

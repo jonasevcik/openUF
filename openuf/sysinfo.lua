@@ -472,7 +472,7 @@ function M.sta_akms(bsses)
 	local out, listed = {}, {}
 	local names = {}
 	for _, b in ipairs(bsses or {}) do
-		if b:match("^[%w%-%._]+$") then names[#names + 1] = b end
+		if util.valid_ifname(b) then names[#names + 1] = b end
 	end
 	if #names == 0 then return out, listed end
 	local text = M._run_cmd("for b in " .. table.concat(names, " ")
@@ -631,7 +631,7 @@ end
 M.PEER_SCAN_DONE = "openuf-peer-scan-done"
 
 function M.peer_scan_cmd(ifname)
-	if type(ifname) ~= "string" or not ifname:match("^[%w%.%-_]+$") then return nil end
+	if not util.valid_ifname(ifname) then return nil end
 	local script = M.peer_match_ucode()
 		.. 'let nl=require("nl80211");'
 		.. 'let r=nl.request(nl.const.NL80211_CMD_GET_SCAN,nl.const.NLM_F_DUMP,{dev:"' .. ifname .. '"});'
