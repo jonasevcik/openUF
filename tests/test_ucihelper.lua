@@ -33,6 +33,11 @@ local function new_mock_uci()
 		if b == nil then
 			db[config][section][".type"] = a
 		elseif type(b) == "table" then
+			-- Real libuci-lua raises on an empty list (OpenWrt 25.12):
+			-- "Cannot set an uci option to an empty table value".
+			if next(b) == nil then
+				error("Cannot set an uci option to an empty table value", 2)
+			end
 			-- Real libuci stringifies list elements on the way through UCI;
 			-- mirror that, so no test can pin a native-number representation
 			-- the production binding never returns.
@@ -1937,6 +1942,32 @@ return {
 				-- a stringified table.
 				assert_eq(s.maclist[1], "00:11:22:33:44:55", "first MAC in the list")
 				assert_eq(s.maclist[2], "66:77:88:99:aa:bb", "second MAC in the list")
+			end)
+		end
+	},
+	{
+		name = "ucihelper: an Allow filter with no addresses denies everyone, a Deny one no one",
+		fn = function()
+			with_ucihelper(function(db)
+				local function push(policy, list)
+					ucihelper.apply_config({radio_table = {}, vap_table = {
+						{ssid = "corp", radio = "radio0", security = "wpa2",
+						 x_passphrase = "hunter22", mac_filter_policy = policy,
+						 mac_filter_list = list},
+					}}, nil)
+					return db.wireless.openuf_radio0_corp
+				end
+				-- Stock (U7LR 6.8.2 ubntbox) sets the policy and adds one MAC
+				-- per entry, so an empty allow list denies every station.
+				-- OpenWrt's ap.uc does the same for macfilter=allow with no
+				-- maclist: macaddr_acl=1 and an empty accept_mac_file.
+				push("allow", {"00:00:5e:00:53:01"})
+				local s = push("allow", {})
+				assert_eq(s.macfilter, "allow", "the policy stays allow, never off")
+				assert_nil(s.maclist, "no list, and the previous address is gone")
+				s = push("deny", {})
+				assert_eq(s.macfilter, "deny", "deny policy written")
+				assert_nil(s.maclist, "an empty deny list is no list")
 			end)
 		end
 	},

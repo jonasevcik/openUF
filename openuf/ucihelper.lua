@@ -1119,8 +1119,19 @@ function M.wlan_add(radio, ssid, security, password, extra, network, wlanconf_id
 			-- handed to the binding as-is -- tostring() would write the
 			-- literal "table: 0x...". Same convention rf_config already uses
 			-- for basic_rate/supported_rates.
+			-- An EMPTY list is deleted instead: UCI has no empty list, and
+			-- libuci-lua raises on one ("Cannot set an uci option to an empty
+			-- table value", 25.12), which failed the whole push. That is how
+			-- an Allow filter with no addresses arrives (or one whose every
+			-- address went to a MAC-based VLAN): macfilter=allow with no
+			-- maclist, which ap.uc turns into macaddr_acl=1 and an empty
+			-- accept file -- everyone denied, as on stock (U7LR 6.8.2).
 			elseif type(v) == "table" then
-				cursor:set("wireless", section_name, k, v)
+				if next(v) == nil then
+					cursor:delete("wireless", section_name, k)
+				else
+					cursor:set("wireless", section_name, k, v)
+				end
 			else
 				cursor:set("wireless", section_name, k, tostring(v))
 			end

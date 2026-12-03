@@ -523,7 +523,7 @@ Settings carried through from the controller:
 |---|---|
 | SSID, passphrase, security | `wifi-iface` ssid/key/encryption |
 | Hide WiFi Name | `hidden` (hostapd `ignore_broadcast_ssid`) |
-| MAC Address Filter | `macfilter` (`disable`/`allow`/`deny`) + `maclist` |
+| MAC Address Filter | `macfilter` (`allow`/`deny`) + `maclist`; off removes both. An **Allow** filter with no addresses is `macfilter=allow` with no `maclist`, which OpenWrt turns into `macaddr_acl=1` and an empty accept file: every client is refused, as on the firmware (U7LR 6.8.2) |
 | WiFi Speed Limit (per WLAN, or per client) | `tc`, not a hostapd option: one HTB class **per client** on the SSID's netdev (download) and on its IFB (upload), see below. The WLAN's profile is stored as `openuf_ratelimit_down`/`openuf_ratelimit_up` (kbps) on the section; a client's own profile is `sta_rates` in `state.json` |
 | WPA2 / WPA3 / WPA2-WPA3 mixed | `encryption=psk2`/`sae`/`sae-mixed`, from the pushed AKM set **plus** `wpa3.transition` — SAE replaces WPA-PSK on the wire, so the AKM alone cannot tell mixed from WPA3-only. Depends on openUF advertising `radio_caps2` bit `0x1` |
 | SAE tuning | `sae.anti_clogging` → `sae_anti_clogging_threshold`, `sae.sync` → `sae_sync` (both as `hostapd_bss_options` raw lines), `sae.groups` → `sae_groups`; only on `sae`/`sae-mixed`. Needs the ucode wifi generator (24.10+). The controller sets them over REST only (`sae_anti_clogging`, `sae_sync`, `sae_groups`) |
