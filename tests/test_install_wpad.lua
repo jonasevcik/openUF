@@ -64,7 +64,10 @@ case "$1" in
 esac
 ]]
 
--- run(manager, installed list, opts) -> rc, output, log, installed-after
+-- The wpad init script: logs its verb.
+local WPAD_INIT_STUB = "#!/bin/sh\necho \"wpad $1\" >> \"$(dirname \"$0\")/initlog\"\n"
+
+-- run(manager, installed list, opts) -> rc, output, log, installed-after, init log
 local function run(manager, installed, opts)
 	opts = opts or {}
 	local dir = os.tmpname()
@@ -73,6 +76,8 @@ local function run(manager, installed, opts)
 	write(dir .. "/" .. manager, manager == "apk" and APK_STUB or OPKG_STUB, "+x")
 	write(dir .. "/installed", table.concat(installed, "\n") .. "\n")
 	write(dir .. "/log", "")
+	write(dir .. "/initlog", "")
+	write(dir .. "/wpad-init", WPAD_INIT_STUB, "+x")
 	write(dir .. "/hostapd", opts.hostapd or "bss_transition_query_rx\n")
 	if opts.fail_add then write(dir .. "/fail_add", table.concat(opts.fail_add, "\n") .. "\n") end
 	if opts.fail_download then write(dir .. "/fail_download", "") end
@@ -83,13 +88,14 @@ local function run(manager, installed, opts)
 	write(dir .. "/run.sh", ". " .. sh_quote(root .. "/install.sh") .. "\nensure_full_wpad\necho \"rc=$?\"\n")
 	local cmd = "cd " .. sh_quote(dir) .. " && PATH=" .. sh_quote(dir) .. ":/usr/bin:/bin"
 		.. " OPENUF_INSTALL_SOURCE_ONLY=1 OPENUF_HOSTAPD=" .. sh_quote(dir .. "/hostapd")
+		.. " OPENUF_WPAD_INIT=" .. sh_quote(dir .. "/wpad-init")
 		.. " sh run.sh 2>&1"
 	local h = io.popen(cmd)
 	local out = h:read("*a")
 	h:close()
-	local log, after = read(dir .. "/log"), read(dir .. "/installed")
+	local log, after, initlog = read(dir .. "/log"), read(dir .. "/installed"), read(dir .. "/initlog")
 	os.execute("rm -rf " .. sh_quote(dir))
-	return tonumber(out:match("rc=(%d+)")), out, log, after
+	return tonumber(out:match("rc=(%d+)")), out, log, after, initlog
 end
 
 local function has(list_text, name)
@@ -120,10 +126,19 @@ return {
 		assert_false(has(after, "wpad-basic-mbedtls"), "the basic build is gone")
 	end },
 
+	{ name = "a swap enables the wpad service before restarting it", fn = function()
+		for _, m in ipairs({"apk", "opkg"}) do
+			local _, _, _, _, initlog = run(m, {"wpad-basic-mbedtls"})
+			assert_eq(initlog, "wpad enable\nwpad restart\n",
+				m .. ": a swap that left the shared init script disabled keeps hostapd down at boot")
+		end
+	end },
+
 	{ name = "apk: a hostapd that is already full is left alone", fn = function()
-		local rc, _, log = run("apk", {"wpad-mbedtls"}, {hostapd = "bss_transition\nwnm_sleep_mode\n"})
+		local rc, _, log, _, initlog = run("apk", {"wpad-mbedtls"}, {hostapd = "bss_transition\nwnm_sleep_mode\n"})
 		assert_eq(rc, 0, "nothing to do is success")
 		assert_eq(changes(log), "", "no package call at all, so no SSID bounces")
+		assert_eq(initlog, "", "and no wpad restart")
 	end },
 
 	{ name = "apk: an unlisted full build (mesh) is recognised by the binary", fn = function()

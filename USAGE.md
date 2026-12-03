@@ -27,7 +27,7 @@ the device has.
 | `lua-openssl` | AES-128-CBC **and AES-128-GCM** (replaces `luacrypto`, which was dropped from the 25.12 feeds). Effectively mandatory — see the GCM note below |
 | `luabitop` | bit operations for Lua 5.1 |
 | `libuci-lua` | `require("uci")` — every radio and WLAN read and write goes through it. Not pulled in by `lua`. Without it the device adopts, reports its ports and statistics and looks perfectly healthy, while `radio_table` goes out **empty** and the controller has no radio to push a WLAN onto: pushes are accepted and no SSID is ever created. openUF says so at startup rather than leaving you to find it |
-| `iw` | Radio and station statistics |
+| `iw` | Radio and station statistics. `iw-full` does as well: the installer checks for the `iw` command, not the package |
 | `lldpd` | LLDP topology announcement and neighbor discovery |
 | `openssl-util` | `openssl` CLI — last-resort AES-**CBC** fallback if `lua-openssl` is unavailable. This path cannot do GCM, so it is not sufficient to complete adoption on its own |
 | `nftables` | Client block/unblock (`openuf/firewall.lua`) **and** Multicast Suppression (`openuf/bcfilter.lua`). ~490 KB with its kernel modules — the first thing that won't fit on a small-flash board, which leaves both features unavailable (openUF logs that rather than pretending) |
@@ -48,7 +48,8 @@ carries `bss_transition_query_rx` and similar event names). A full build is left
 alone, so no SSID bounces for nothing. A basic one is replaced by the full build
 of the same crypto library: on apk in one transaction that changes nothing if it
 fails, on opkg only after the new package has downloaded, with the basic build put
-back if the install still fails. Then `wpad` is restarted so hostapd re-executes.
+back if the install still fails. Then `wpad` is enabled and restarted, so hostapd
+re-executes and comes back at the next boot.
 
 > **AES-GCM is required for adoption.** UniFi Network Application 10.4.57 will
 > not finish provisioning a device until it has received a genuine
@@ -119,7 +120,8 @@ What `install.sh install` does:
   an old copy onto a new OpenWrt is a silent version mismatch
 - Symlinks `/opt/openuf/hook/syswrapper.sh` → `/usr/bin/syswrapper.sh`
 - Creates `/etc/init.d/openuf` with two procd service instances (announce + inform)
-- Enables and starts the service
+- Enables and starts the service, or restarts it when it is already running: procd ignores
+  a `start` of a running service, which left a re-install running the old code until a reboot
 - Enables and starts `lldpd`
 
 To uninstall:

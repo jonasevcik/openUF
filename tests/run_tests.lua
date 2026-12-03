@@ -185,6 +185,7 @@ local test_files = {
 	"tests/test_modelmap.lua",
 	"tests/test_install_wpad.lua",
 	"tests/test_install_shells.lua",
+	"tests/test_install_deps.lua",
 	"tests/test_plugins.lua",
 }
 

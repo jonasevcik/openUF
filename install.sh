@@ -11,7 +11,7 @@
 INSTALL_DIR=/opt/openuf
 STATE_DIR=/etc/openuf
 BIN_LINK=/usr/bin/syswrapper.sh
-INIT_SCRIPT=/etc/init.d/openuf
+INIT_SCRIPT=${OPENUF_INIT_SCRIPT:-/etc/init.d/openuf}
 
 # ── Package manager ─────────────────────────────────────────────────────────
 # OpenWrt 25.12 replaced opkg with apk. Both are supported: every package
@@ -82,6 +82,7 @@ fi
 # binary carries bss_transition_query_rx and friends (ubus/event names), so a
 # grep for it matches basic builds too.
 HOSTAPD_BIN=${OPENUF_HOSTAPD:-/usr/sbin/hostapd}
+WPAD_INIT=${OPENUF_WPAD_INIT:-/etc/init.d/wpad}
 
 hostapd_full() { grep -q wnm_sleep_mode "$HOSTAPD_BIN" 2>/dev/null; }
 
@@ -134,7 +135,16 @@ ensure_full_wpad() {
 	fi
 	# The package scripts swap the daemon, but netifd configured the radios
 	# against the old one; `wifi up` alone does not re-exec hostapd.
-	[ -x /etc/init.d/wpad ] && /etc/init.d/wpad restart >/dev/null 2>&1
+	#
+	# enable first. Upstream 24.10.8 and 25.12.0 ship the wpad init script in
+	# hostapd-common, which a swap leaves installed and enabled, but a fork
+	# saw one in a single apk transaction (removed build's prerm disabling
+	# it after the new build's postinst enabled it) leave hostapd down at the
+	# next boot. Idempotent, and a disabled wpad means no WiFi at all.
+	if [ -x "$WPAD_INIT" ]; then
+		"$WPAD_INIT" enable >/dev/null 2>&1
+		"$WPAD_INIT" restart >/dev/null 2>&1
+	fi
 	command -v wifi >/dev/null 2>&1 && wifi up >/dev/null 2>&1
 	hostapd_full && return 0
 	echo "WARNING: $_want is installed but $HOSTAPD_BIN still has no 802.11v support."
@@ -181,6 +191,40 @@ shells_remove() {
 	fi
 	rm -f "$_t"
 	return "$_rc"
+}
+
+# ── Required packages and the service ───────────────────────────────────────
+REQUIRED_PKGS="lua lua-cjson luasocket lua-openssl luabitop libuci-lua iw"
+
+# The required packages that are not installed, space-separated. iw is read
+# off the command, not the package: iw-full provides it, and opkg (24.10.8)
+# then lists no package named iw and refuses to install one ("Package iw
+# wants to install file /usr/sbin/iw ... already provided by iw-full"),
+# which failed the whole dependency install. apk counts iw-full as iw.
+required_missing() {
+	_m=""
+	for _p in $REQUIRED_PKGS; do
+		if [ "$_p" = iw ]; then
+			command -v iw >/dev/null 2>&1 && continue
+		elif pkg_installed "$_p"; then
+			continue
+		fi
+		_m="$_m $_p"
+	done
+	printf '%s' "${_m# }"
+}
+
+# Start the daemon, or restart it when it already runs. procd ignores a
+# start whose instances have not changed, and openUF's command line never
+# does: a re-install over a running daemon left the old code in memory until
+# the next reboot. restart on a stopped service works too, but prints a ubus
+# "Not found" for the delete, hence the check.
+start_openuf() {
+	if "$INIT_SCRIPT" running >/dev/null 2>&1; then
+		"$INIT_SCRIPT" restart
+	else
+		"$INIT_SCRIPT" start
+	fi
 }
 
 # The tests source this file for the functions above and stop here.
@@ -356,17 +400,12 @@ case "$ACTION" in
 		# adopts, reports its ports and its statistics and looks perfectly
 		# healthy, while radio_table goes out EMPTY and the controller has no
 		# radio to push a WLAN onto. Nothing logs and nothing errors.
-		MISSING=""
-		for pkg in lua lua-cjson luasocket lua-openssl luabitop libuci-lua iw; do
-			if ! pkg_installed "$pkg"; then
-				MISSING="$MISSING $pkg"
-			fi
-		done
+		MISSING=$(required_missing)
 		if [ -n "$MISSING" ]; then
-			echo "Installing required packages:$MISSING"
+			echo "Installing required packages: $MISSING"
 			pkg_add $MISSING || {
-				echo "WARNING: failed to install:$MISSING"
-				echo "  Install them by hand with: $PKG_CMD$MISSING"
+				echo "WARNING: failed to install: $MISSING"
+				echo "  Install them by hand with: $PKG_CMD $MISSING"
 				echo "  Without lua-openssl in particular, adoption cannot complete"
 				echo "  (the controller requires a genuine AES-128-GCM inform)."
 			}
@@ -442,7 +481,7 @@ case "$ACTION" in
 
 		# Enable and start services
 		"$INIT_SCRIPT" enable 2>/dev/null
-		"$INIT_SCRIPT" start
+		start_openuf
 
 		# Enable lldpd
 		if [ -f /etc/init.d/lldpd ]; then
