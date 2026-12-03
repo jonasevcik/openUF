@@ -141,6 +141,48 @@ ensure_full_wpad() {
 	return 1
 }
 
+# ── Login shells ────────────────────────────────────────────────────────────
+# dropbear accepts a login only when the account's shell is listed in
+# /etc/shells ("User 'ubnt' has invalid shell, rejected", before the password
+# is even asked), so the bootstrap account's adopt-shell.sh must be listed.
+# OpenSSH, which the Docker lab runs, has no such check.
+SHELLS_FILE=${OPENUF_SHELLS:-/etc/shells}
+
+shells_add() {
+	grep -qxF "$1" "$SHELLS_FILE" 2>/dev/null && return 0
+	if [ ! -f "$SHELLS_FILE" ]; then
+		# musl reads a missing file as "/bin/sh and /bin/csh"; root's shell
+		# on OpenWrt is /bin/ash. Creating the file with only our line would
+		# take those away.
+		printf '/bin/sh\n/bin/ash\n' > "$SHELLS_FILE" || return 1
+	elif [ -s "$SHELLS_FILE" ] && [ -n "$(tail -c 1 "$SHELLS_FILE")" ]; then
+		echo >> "$SHELLS_FILE" || return 1
+	fi
+	echo "$1" >> "$SHELLS_FILE"
+}
+
+# Whole-line, fixed-string removal; every other line stays.
+shells_remove() {
+	grep -qxF "$1" "$SHELLS_FILE" 2>/dev/null || return 0
+	_t=$(mktemp 2>/dev/null)
+	if [ ! -f "$_t" ]; then
+		echo "Warning: mktemp failed, leaving $SHELLS_FILE alone."
+		return 1
+	fi
+	grep -vxF -e "$1" "$SHELLS_FILE" > "$_t"
+	# 1 is an empty result, legitimate here. 2 is an error: the temp file is
+	# then partial, and copying it back would drop root's own shell.
+	if [ "$?" -le 1 ]; then
+		cat "$_t" > "$SHELLS_FILE"
+		_rc=$?
+	else
+		echo "Warning: could not rewrite $SHELLS_FILE, leaving it alone."
+		_rc=1
+	fi
+	rm -f "$_t"
+	return "$_rc"
+}
+
 # The tests source this file for the functions above and stop here.
 [ -n "${OPENUF_INSTALL_SOURCE_ONLY:-}" ] && return 0
 
@@ -411,6 +453,11 @@ case "$ACTION" in
 			echo "  /etc/init.d/lldpd enable && /etc/init.d/lldpd start"
 		fi
 
+		# busybox passwd, not `openssl passwd`: OpenWrt ships no openssl CLI
+		# by default, and the empty hash that left was refused by dropbear
+		# ("has blank password, rejected").
+		set_ubnt_password() { printf 'ubnt\nubnt\n' | passwd ubnt >/dev/null 2>&1; }
+
 		# ── Optional: --bootstrap-adopt ──────────────────────────────────
 		# Creates a temporary, non-root SSH account (ubnt/ubnt) matching real
 		# Ubiquiti hardware's factory-default login, so first adoption can
@@ -452,8 +499,11 @@ case "$ACTION" in
 
 				echo "ubnt:x:$BA_UID:$BA_GID:openuf bootstrap adoption:$STATE_DIR:$ADOPT_SHELL" \
 					>> /etc/passwd
-				HASH=$(openssl passwd -6 ubnt)
-				echo "ubnt:$HASH:::::::" >> /etc/shadow
+				# Locked ("*") until passwd sets it, so a failure leaves no
+				# login rather than a blank one.
+				echo "ubnt:*:::::::" >> /etc/shadow
+				set_ubnt_password \
+					|| echo "  WARNING: could not set the ubnt password; the account stays locked."
 
 				chgrp "$BA_GID" "$STATE_DIR"
 				chmod g+w "$STATE_DIR"
@@ -481,6 +531,21 @@ case "$ACTION" in
 				echo "  restricted to running 'syswrapper.sh set-adopt' only."
 				echo "  It self-locks once the device is adopted and"
 				echo "  re-enables on factory reset."
+			fi
+		fi
+
+		# Outside the flag: an account made by an earlier install needs both
+		# repairs as much as a new one. That install listed no shell and,
+		# on an image without the openssl CLI, left an empty hash ("!" once
+		# inform has locked it); the lock state is kept.
+		if grep -q "^ubnt:.*:$INSTALL_DIR/hook/adopt-shell.sh\$" /etc/passwd 2>/dev/null; then
+			shells_add "$INSTALL_DIR/hook/adopt-shell.sh" \
+				|| echo "WARNING: could not add adopt-shell.sh to $SHELLS_FILE; dropbear will refuse the ubnt login."
+			if grep -q "^ubnt:" /etc/shadow 2>/dev/null; then
+				case "$(awk -F: '$1 == "ubnt" { print $2 }' /etc/shadow)" in
+					"")  set_ubnt_password ;;
+					"!") set_ubnt_password && passwd -l ubnt >/dev/null 2>&1 ;;
+				esac
 			fi
 		fi
 
@@ -526,6 +591,7 @@ case "$ACTION" in
 		if grep -q "^openuf:" /etc/group 2>/dev/null; then
 			sed -i '/^openuf:/d' /etc/group
 		fi
+		shells_remove "$INSTALL_DIR/hook/adopt-shell.sh"
 
 		# Drop the sysupgrade keep-list entry for conf.lua: that file goes
 		# with $INSTALL_DIR (below), and a line pointing at nothing is just

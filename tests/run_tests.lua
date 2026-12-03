@@ -184,6 +184,7 @@ local test_files = {
 	"tests/test_switchvlan.lua",
 	"tests/test_modelmap.lua",
 	"tests/test_install_wpad.lua",
+	"tests/test_install_shells.lua",
 	"tests/test_plugins.lua",
 }
 

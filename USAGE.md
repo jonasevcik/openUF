@@ -380,6 +380,12 @@ sh install.sh install --bootstrap-adopt
   that permits exactly one thing: running `[/usr/bin/]syswrapper.sh set-adopt
   <url> <key> [<mac>]`. Any other command, or a plain interactive login attempt, is refused
   outright — the account can never be used as a general-purpose shell.
+- dropbear refuses a login whose shell is missing from `/etc/shells`, so the
+  installer lists `adopt-shell.sh` there (sysupgrade keeps the file). The
+  password is set with busybox `passwd`: OpenWrt has no `openssl` CLI by default.
+  The account needs dropbear's password login (`PasswordAuth on`, the OpenWrt
+  default). Re-running `install` repairs an account made by an older installer,
+  which left it unlisted and, without `openssl`, with an empty password.
 - Once the device is adopted, `inform.lua` locks the account (`passwd -l`) —
   it detects this within one poll interval (~10s) of the SSH-driven
   `set-adopt` writing new state. It re-enables the account automatically on
@@ -389,8 +395,8 @@ sh install.sh install --bootstrap-adopt
   creates this account and behaves exactly as documented above — the admin
   sets their own root password.
 
-`uninstall` always removes the bootstrap account if present, regardless of
-whether `--bootstrap-adopt` is passed to it.
+`uninstall` always removes the bootstrap account and its `/etc/shells` line if
+present, regardless of whether `--bootstrap-adopt` is passed to it.
 
 ### L2 adoption (device and controller on the same subnet)
 
@@ -2003,6 +2009,7 @@ grep -o '"mac":"[^"]*"' /etc/openuf/state.json # openUF's identity
 | SSID not appearing after adoption | Check `uci show wireless`, check `loglevel` in `/var/log/openuf.log` |
 | `lldp_table` empty | `lldpd` not running — run `/etc/init.d/lldpd start` |
 | Wired clients reach LAN peers but not the gateway or internet, while WiFi clients on the same AP are fine (DSA boards) | The VLAN-SSID bridge shares the physical uplink with `br-lan`, so the switch's single hardware FDB learns the router's MAC against the tagged port. openUF sets `learning '0'` on that port to prevent it — check `bridge fdb show` for the router's MAC carrying `offload` on `<uplink>.<vid>` instead of the bare uplink, and confirm `network.openuf_brport<vid>` exists |
+| Controller's SSH login as `ubnt` fails; `logread` shows dropbear's "User 'ubnt' has invalid shell, rejected" or "has blank password, rejected" | An account made by an older installer. Re-run `sh install.sh install` (no flag needed) to list the shell and set the password. |
 | Bootstrap account (`ubnt`) doesn't lock after adoption, or doesn't re-enable after a factory reset | `inform.lua` must be running for this — it's what detects the state change and runs `passwd -l`/`-u` (see § SSH prerequisite). Check `/var/log/openuf.log`. |
 
 Log file: `/var/log/openuf.log`
