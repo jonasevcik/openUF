@@ -61,6 +61,21 @@ end
 
 local function ev(t, n) return {[STA] = {t = t, n = n or 1}} end
 
+-- `nft -t list table bridge openuf_assoc` as nft 1.1.6 prints it, every set
+-- at `size`, `skip` left out; the chain is abridged.
+local function terse_listing(size, skip)
+	local out = {"table bridge openuf_assoc {"}
+	for _, s in ipairs(at.SETS) do
+		if s ~= skip then
+			out[#out + 1] = "\tset " .. s .. " {\n\t\ttype ether_addr\n\t\tsize " .. size
+				.. "\n\t\tflags dynamic,timeout\n\t\tcounter\n\t\ttimeout 2m\n\t}\n"
+		end
+	end
+	out[#out + 1] = "\tchain track {\n\t\ttype filter hook forward priority filter + 10; policy accept;\n"
+		.. "\t\tudp sport 68 udp dport 67 add @dhcp_req { ether saddr }\n\t}\n}"
+	return table.concat(out, "\n")
+end
+
 return {
 	{
 		name = "assoctrack: parse_events keeps the four connection events, timestamped",
@@ -138,8 +153,8 @@ return {
 			assert_true(s:find("^table bridge openuf_assoc\ndelete table bridge openuf_assoc\n") ~= nil,
 				"create-delete-create: a re-run replaces instead of appending rules")
 			for _, name in ipairs(at.SETS) do
-				assert_true(s:find("set " .. name .. " { type ether_addr; flags dynamic,timeout; timeout 120s; counter; }", 1, true) ~= nil,
-					name .. " is a timed, counting dynamic set")
+				assert_true(s:find("set " .. name .. " { type ether_addr; flags dynamic,timeout; timeout 120s; size 4096; counter; }", 1, true) ~= nil,
+					name .. " is a timed, counting, capped dynamic set")
 			end
 			-- `add`, never `update`: update refreshes the element and the
 			-- first-seen time would be lost.
@@ -331,24 +346,51 @@ return {
 		end
 	},
 	{
-		name = "assoctrack: ensure_table installs only when the table is missing",
+		name = "assoctrack: table_current wants every set at SET_SIZE (real nft -t listing)",
 		fn = function()
-			local o = at._exec
-			local cmds = {}
+			-- `nft -t list table bridge openuf_assoc` on the Archer C5 (nft
+			-- 1.1.6), as an older openUF left it: no size given, so 65535.
+			local old = terse_listing("65535")
+			assert_false(at.table_current(old), "the kernel default is not the cap")
+			assert_true(at.table_current(terse_listing("4096")), "every set at 4096")
+			assert_false(at.table_current(terse_listing("4096", "dns_resp")), "a set missing")
+			assert_false(at.table_current(""), "no table")
+			assert_false(at.table_current(nil), "no output")
+		end
+	},
+	{
+		name = "assoctrack: ensure_table keeps a current table, installs a missing one, reshapes an old one once",
+		fn = function()
+			local oe, op = at._exec, at._popen
+			local listing, cmds = "", {}
 			at._exec = function(cmd) cmds[#cmds + 1] = cmd; return 0 end  -- Lua 5.1 shape
-			local ok1 = at.ensure_table()
-			at._exec = function(cmd)
+			at._popen = function(cmd)
 				cmds[#cmds + 1] = cmd
-				if cmd:find("nft list table", 1, true) then return 1 end
-				return 0
+				assert_true(cmd:find("nft -t list table bridge openuf_assoc", 1, true) ~= nil,
+					"listed without elements: the check costs the same however full the sets are")
+				return listing
 			end
-			local before = #cmds
-			local ok2 = at.ensure_table()
-			at._exec = o
-			assert_true(ok1, "present")
-			assert_eq(before, 1, "present: only listed, never rebuilt (that would empty the sets)")
-			assert_true(ok2, "installed")
-			assert_true(cmds[#cmds]:find("^nft %-f ") ~= nil, "missing: loaded from a script")
+			local function run(l)
+				listing, cmds = l, {}
+				return at.ensure_table(), cmds
+			end
+			at._reshaped = false
+			local ok, c = run(terse_listing("4096"))
+			assert_true(ok, "current")
+			assert_eq(#c, 1, "current: only listed, never rebuilt (that would empty the sets)")
+			ok, c = run("")
+			assert_true(ok, "installed")
+			assert_true(c[#c]:find("^nft %-f ") ~= nil, "missing: loaded from a script")
+			assert_false(at._reshaped, "an install is not a reshape")
+			ok, c = run(terse_listing("65535"))
+			assert_true(ok, "reshaped")
+			assert_true(c[#c]:find("^nft %-f ") ~= nil, "an older openUF's table is rebuilt")
+			ok, c = run(terse_listing("65535"))
+			assert_true(ok, "kept")
+			assert_eq(#c, 1, "a table still read as stale after one reshape is kept, not rebuilt every check")
+			ok, c = run("")
+			assert_true(c[#c]:find("^nft %-f ") ~= nil, "a missing table is still installed after the latch")
+			at._exec, at._popen, at._reshaped = oe, op, false
 		end
 	},
 	{

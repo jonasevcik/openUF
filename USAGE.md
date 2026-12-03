@@ -1337,7 +1337,9 @@ The DHCP and DNS stages come from `table bridge openuf_assoc`. It has five dynam
 on the station MAC (`dhcp_req`, `dhcp_ack`, `ip_seen`, `dns_q`, `dns_resp`), filled with
 `add`, which never refreshes an element. So each element's remaining `expires` dates the
 first matching frame to the millisecond, and its counter counts the rest. The table never
-drops or changes a frame. When hostapd reports a new 802.11 authentication, the event collector
+drops or changes a frame. Each set holds at most 4096 MACs (the wired side's count too); a
+full set records nothing new until elements expire, so an attempt that starts then may get
+no event or a false DHCP or DNS failure. When hostapd reports a new 802.11 authentication, the event collector
 clears that station's elements right away, before the station can send any data.
 
 The verdict is reached once the station gets a DNS answer (success). Otherwise it comes when
@@ -1363,6 +1365,8 @@ Troubleshooting:
 - `grep notif_assoc_stat /etc/openuf/state.json` must read `true`. It is set from the
   controller's `mgmt_cfg`. A Force Provision resends it.
 - `nft list table bridge openuf_assoc` must exist. Its sets fill while a client connects.
+  `nft -t list table bridge openuf_assoc` shows `size 4096` on every set; a table an older
+  openUF left is rebuilt once at startup (`rebuilding bridge openuf_assoc` in the log).
 - `head /tmp/openuf-rrm.jsonl` lines must start with a number (the uptime stamp). Unstamped
   lines come from a collector an older openUF started. It is replaced within a minute.
   The file is drained every 250 ms and the collector drops probe requests, which nothing

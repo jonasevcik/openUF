@@ -51,6 +51,15 @@ M.NFT_TABLE  = M.NFT_FAMILY .. " " .. M.NFT_NAME
 -- reference the parser subtracts `expires` from.
 M.SET_TIMEOUT = 120
 
+-- Elements per set. A set with no size gets the kernel's 65535, and every
+-- source MAC the bridge forwards lands in ip_seen, the wired side's included:
+-- a LAN host spoofing source addresses could hold kernel memory for 327k
+-- elements across the five sets, and read_sets would parse every one. Real
+-- use is far below the cap (16 in ip_seen on the busier home AP). A full set
+-- adds nothing and the frame passes (the rule breaks, the chain accepts);
+-- only the evidence for a station that arrives meanwhile is missing.
+M.SET_SIZE = 4096
+
 -- How long a station has after association to finish the handshake.
 M.AUTH_WINDOW = 10
 -- How long a station has after authorization to show DHCP/DNS evidence.
@@ -75,7 +84,8 @@ function M.nft_script()
 	}
 	for _, s in ipairs(M.SETS) do
 		lines[#lines + 1] = string.format(
-			"  set %s { type ether_addr; flags dynamic,timeout; timeout %ds; counter; }", s, t)
+			"  set %s { type ether_addr; flags dynamic,timeout; timeout %ds; size %d; counter; }",
+			s, t, M.SET_SIZE)
 	end
 	local rules = {
 		-- Client -> server: the station asked for a lease.
@@ -102,12 +112,37 @@ end
 
 M.SCRIPT_PATH = "/tmp/openuf-assoc.nft"
 
--- Install the table if it is not there. Checked rather than rebuilt every
--- cycle: a rebuild empties the sets, which would erase the evidence of any
--- connection in flight.
+-- True when the listing holds every set of M.SETS at SET_SIZE.
+function M.table_current(text)
+	local size = {}
+	for name, body in tostring(text or ""):gmatch("set%s+([%w_]+)%s*(%b{})") do
+		size[name] = tonumber(body:match("size%s+(%d+)"))
+	end
+	for _, s in ipairs(M.SETS) do
+		if size[s] ~= M.SET_SIZE then return false end
+	end
+	return true
+end
+
+-- Install the table if it is not there, or rebuild it if its sets are not
+-- the ones nft_script makes -- a table an older openUF left behind (an
+-- upgrade without a reboot) keeps that version's sets, and a set's size
+-- cannot be changed in place. Checked rather than rebuilt every cycle: a
+-- rebuild empties the sets, which would erase the evidence of any connection
+-- in flight. `-t` leaves the elements out, so the check costs the same
+-- however full the sets are. A shape rebuild happens once per process: a
+-- table this process built and still reads as stale (an nft that prints sets
+-- differently) is kept, not rebuilt every check.
+M._reshaped = false
+
 function M.ensure_table()
-	if exec_ok(M._exec("nft list table " .. M.NFT_TABLE .. " >/dev/null 2>&1")) then
-		return true
+	local have = M._popen("nft -t list table " .. M.NFT_TABLE .. " 2>/dev/null") or ""
+	if M.table_current(have) then return true end
+	if have:find("table", 1, true) then
+		if M._reshaped then return true end
+		M._reshaped = true
+		io.stderr:write("openuf: assoctrack: rebuilding " .. M.NFT_TABLE
+			.. " -- its sets are not the current shape\n")
 	end
 	local f = io.open(M.SCRIPT_PATH, "w")
 	if not f then return false end
