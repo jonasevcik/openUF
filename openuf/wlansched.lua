@@ -153,15 +153,65 @@ local function restart_beacon(ifname)
 	return tostring(M._popen(cli .. "update_beacon 2>/dev/null") or ""):match("^OK") ~= nil
 end
 
+-- The VLAN netdevs of one BSS (private pre-shared keys, MAC-based VLANs):
+-- the second field of each "<vid> <netdev>" line of the vlan_file ap.uc's
+-- iface_vlan writes for it. hostapd creates and brings them up once, at
+-- start. Taking the BSS's netdev down closes them too (mac80211 closes an
+-- AP's VLANs with it) and nothing opens them again.
+function M.vlan_ifaces(ifname)
+	local out = {}
+	local text = M._read_file("/var/run/hostapd-" .. ifname .. ".vlan") or ""
+	for line in text:gmatch("[^\n]+") do
+		local name = line:match("^%s*%d+%s+(%S+)")
+		if name and valid_ifname(name) then out[#out + 1] = name end
+	end
+	return out
+end
+
+-- The BSS's netdev up together with its VLAN netdevs. When hostapd sees the
+-- BSS come up it reinstalls every group key of it, each VLAN's own
+-- included, and a VLAN netdev that is still down refuses its key (ENETDOWN):
+-- broadcast to that VLAN's clients would go out unencrypted until the next
+-- group rekey, never with a rekey interval of 0. mac80211 opens a VLAN
+-- netdev only once its BSS runs, so hostapd is held (SIGSTOP) across the
+-- lot and reads the events after. A background CONT 2 s on resumes it even
+-- if this shell dies in between. State is read back by the caller.
+local function vlans_up_cmd(ifname, vlans)
+	local cmd = {
+		"p=$(pidof hostapd)",
+		"[ -n \"$p\" ] && { (sleep 2; kill -CONT $p) >/dev/null 2>&1 & kill -STOP $p; }",
+		"ip link set dev " .. ifname .. " up 2>/dev/null",
+	}
+	for _, v in ipairs(vlans) do
+		cmd[#cmd + 1] = "ip link set dev " .. v .. " up 2>/dev/null"
+	end
+	cmd[#cmd + 1] = "[ -n \"$p\" ] && kill -CONT $p"
+	return table.concat(cmd, "; ")
+end
+
 -- Take one BSS off the air (its netdev down) or put it back on (netdev up,
--- then restart_beacon). Also used by guest selfrun (inform._guest_selfrun).
--- A BSS whose beacon does not restart goes down again, so a caller that
--- keeps it in its ledger retries the whole bring-up rather than leaving an
--- up netdev with no beacon. Returns true if the BSS is now as asked.
+-- its VLAN netdevs up, then restart_beacon). Also used by guest selfrun
+-- (inform._guest_selfrun). A BSS whose beacon does not restart, or one of
+-- whose VLAN netdevs stays down, goes down again, so a caller that keeps it
+-- in its ledger retries the whole bring-up rather than leaving it half up.
+-- A vlan_file line whose netdev does not exist is skipped, so a stale one
+-- cannot keep the BSS off. Returns true if the BSS is now as asked.
 function M.set_bss(ifname, up)
 	if not valid_ifname(ifname) then return false end
 	if not up then return set_link(ifname, false) end
-	if not set_link(ifname, true) then return false end
+	local vlans = M.vlan_ifaces(ifname)
+	if #vlans == 0 then
+		if not set_link(ifname, true) then return false end
+	else
+		M._exec(vlans_up_cmd(ifname, vlans))
+		if not M.is_up(ifname) then return false end
+		for _, v in ipairs(vlans) do
+			if M.is_up(v) == false then
+				set_link(ifname, false)
+				return false
+			end
+		end
+	end
 	if restart_beacon(ifname) then return true end
 	set_link(ifname, false)
 	return false
