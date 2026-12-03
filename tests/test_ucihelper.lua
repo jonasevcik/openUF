@@ -636,6 +636,32 @@ return {
 		end
 	},
 	{
+		-- libuci reports a failed commit as (false, msg), not a raise. Taken
+		-- as success, the reload brought the OLD wireless config back up and
+		-- inform never retried the push.
+		name = "ucihelper: apply_config raises on a failed wireless commit, before any reload",
+		fn = function()
+			with_ucihelper(function(_, cmds)
+				local c = ucihelper._uci.cursor()
+				local real_commit = c.commit
+				c.commit = function(self, config)
+					if config == "wireless" then return false, "Permission denied" end
+					return real_commit(self, config)
+				end
+				local ok, err = pcall(ucihelper.apply_config, {radio_table = {},
+					vap_table = {{ssid = "home", radio = "radio0", security = "wpa2",
+						x_passphrase = "hunter22"}}}, {net = {lan_cpueth = "eth1"}})
+				c.commit = real_commit
+				assert_false(ok, "the failed commit raises")
+				assert_contains(tostring(err), "Permission denied", "with libuci's message")
+				for _, cmd in ipairs(cmds) do
+					assert_false(cmd:find("wifi reload", 1, true) ~= nil,
+						"no reload of the unchanged config")
+				end
+			end)
+		end
+	},
+	{
 		name = "ucihelper: ensure_vlan_network is idempotent",
 		fn = function()
 			with_ucihelper(function(db)

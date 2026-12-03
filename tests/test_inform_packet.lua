@@ -3832,6 +3832,53 @@ return {
 		end
 	},
 	{
+		-- syswrapper.sh apply-config (U7LR 6.8.2): a failed fast apply falls
+		-- back to ONE full provision from the stored system.cfg, and the
+		-- cfgversion -- adopted before the apply -- is never taken back.
+		-- system_cfg only arrives with a new cfgversion, so a failure dropped
+		-- without a retry kept the old WLANs until the next controller change.
+		name = "inform packet: a failed WiFi apply is retried once as a full provision, cfgversion kept",
+		fn = function()
+			local orig_usteer, orig_err = inform._usteer.set_enabled, io.stderr
+			inform._usteer.set_enabled = function() end
+			local logged = {}
+			io.stderr = {write = function(_, s) logged[#logged + 1] = s end}
+			local sys_cfg = "aaa.1.ssid=openuf-test\naaa.1.wpa=2\naaa.1.wpa.psk=TestPass123\n"
+				.. "wireless.1.ssid=openuf-test\nwireless.1.parent=radio0\n"
+			local resp = ('{"_type":"setparam","mgmt_cfg":"cfgversion=abc123\\n","system_cfg":"%s"}')
+				:format(sys_cfg:gsub("\n", "\\n"))
+			local function run(fail_times)
+				local st, calls, inputs = sample_state({cfgversion = "old"}), 0, {}
+				inform._ucihelper = {apply_config = function(r)
+					calls = calls + 1
+					inputs[calls] = r
+					if calls <= fail_times then error("uci commit wireless failed") end
+				end}
+				logged = {}
+				inform.handle_response(resp, st, {net = {lan_cpueth = "eth0"}})
+				return st, calls, inputs
+			end
+
+			local st, calls, inputs = run(1)
+			assert_eq(calls, 2, "one failure -> one full-provision retry")
+			assert_eq(inputs[2].vap_table[1].ssid, "openuf-test", "the retry applies the same push")
+			assert_eq(st.cfgversion, "abc123", "cfgversion adopted, as the firmware does")
+			assert_contains(table.concat(logged), "full provision", "the fallback is logged")
+
+			st, calls = run(5)
+			assert_eq(calls, 2, "a second failure gives up: no loop")
+			assert_eq(st.cfgversion, "abc123", "cfgversion still adopted after both fail")
+			assert_contains(table.concat(logged), "failed too", "the give-up is logged")
+
+			st, calls = run(0)
+			assert_eq(calls, 1, "a clean apply runs once")
+			assert_eq(#logged, 0, "and logs nothing")
+
+			inform._ucihelper = nil
+			inform._usteer.set_enabled, io.stderr = orig_usteer, orig_err
+		end
+	},
+	{
 		name = "inform packet: handle_response setparam skips ucihelper.apply_config when system_cfg has no WiFi keys",
 		fn = function()
 			local st = sample_state()

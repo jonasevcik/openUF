@@ -2546,10 +2546,17 @@ function M.apply_config(resp, cfg, opts)
 		end
 	end
 	-- Everything the loop staged, in one rewrite of /etc/config/wireless.
-	wcursor:commit("wireless")
+	-- libuci answers a failed commit with false and a message rather than a
+	-- raise; without the check the reload below would bring the OLD config
+	-- back up and the push would count as applied (inform's _provision_wifi
+	-- retries a raise as a full provision).
+	local committed, commit_err = wcursor:commit("wireless")
 	do
 		local plugins = get_plugins()
 		if plugins and plugins.end_pass then plugins.end_pass() end
+	end
+	if committed == false then
+		error("uci commit wireless failed: " .. tostring(commit_err))
 	end
 
 	-- A VLAN no WLAN uses may still be wanted by a wired port assigned to it

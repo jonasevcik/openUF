@@ -4621,7 +4621,7 @@ function M.handle_response(json_str, st, cfg)
 						M._steering_flags(vap_table, sys_raw)
 					M._usteer.set_enabled(steering_active, cfg, roam_assist_active)
 					M._usteer_filter_next = 0   -- re-check the sync filter next tick
-					pcall(ufuci.apply_config,
+					M._provision_wifi(ufuci,
 						{radio_table = radio_table, vap_table = vap_table, network_table = {}},
 						cfg, {band_steering_active = steering_active,
 							roam_assist_active = roam_assist_active,
@@ -4988,6 +4988,32 @@ function M.handle_response(json_str, st, cfg)
 		return true  -- signal: send follow-up inform immediately
 	end
 
+	return false
+end
+
+-- One push's WiFi pass, the way the firmware runs one (syswrapper.sh
+-- apply-config, U7LR 6.8.2): when the fast apply fails, ONE full provision
+-- from the stored system.cfg (`rc restart`), then a log line and nothing
+-- more. The outcome never reaches the controller: mcad adopted the
+-- cfgversion before the apply ran, and so does handle_response. system_cfg
+-- only arrives with a new cfgversion, so a failure dropped without a retry
+-- left the old WLANs up until the next change in the controller.
+-- apply_config rebuilds every openuf_ section from the push on each call, so
+-- the full provision here is the same call again; a raise leaves the plugin
+-- pass open, which is closed first. _network_dirty is deliberately kept: if
+-- the first try created a VLAN bridge, the retry reloads netifd for it.
+function M._provision_wifi(ufuci, push, cfg, opts)
+	local ok, err = pcall(ufuci.apply_config, push, cfg, opts)
+	if ok then return true end
+	local plugins = M._plugins
+	io.stderr:write("inform: wifi apply failed (" .. tostring(err)
+		.. "), retrying as a full provision\n")
+	if plugins and plugins.end_pass then pcall(plugins.end_pass) end
+	ok, err = pcall(ufuci.apply_config, push, cfg, opts)
+	if ok then return true end
+	io.stderr:write("inform: full provision failed too (" .. tostring(err)
+		.. "); the WLANs keep their previous config until the next push\n")
+	if plugins and plugins.end_pass then pcall(plugins.end_pass) end
 	return false
 end
 
