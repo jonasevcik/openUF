@@ -7090,7 +7090,15 @@ function M._tick(st, cfg, ufhw, ctx)
 	return ctx.interval
 end
 
+-- state.json holds the authkey: owner-only, unless the --bootstrap-adopt
+-- account must read it too (state.lua's share_group).
+function M._set_state_sharing(cfg)
+	local user = cfg and cfg.config and cfg.config.bootstrap_adopt_user
+	M._state.share_group = user and M._state.SHARE_GROUP or nil
+end
+
 function M.run(cfg, ufhw)
+	M._set_state_sharing(cfg)
 	local st = state.load()
 	M._reapply_static_ip(st, cfg)
 	-- The MAC persisted by the previous run, before _populate_net_info

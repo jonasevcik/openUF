@@ -211,25 +211,82 @@ end
 -- A side effect worth knowing: the bootstrap account now needs write
 -- permission on the DIRECTORY, not on the previous file.
 --
+-- The write and the close are both checked: stdio buffers the body, so a
+-- full overlay surfaces as ENOSPC at close, and renaming that short file into
+-- place was exactly the truncation the rename exists to prevent. The temp
+-- name carries the pid: inform and syswrapper both save, and with one shared
+-- name one process's truncate-and-write could land in the file the other was
+-- about to rename.
+--
+-- The file holds the authkey, so it is not left at the umask's 0644: the
+-- EMPTY temp file is restricted before the body goes in, and the rename
+-- carries that mode over. One fork per save; saves follow controller events,
+-- not the heartbeat. Not a umask on the whole daemon: hostapd reads files the
+-- daemon writes (the macvlan accept files next to this one).
+--
 -- M.last_written keeps the exact bytes, so inform's change detection can tell
 -- this process's own write from syswrapper's: without it every save was read
 -- back on the next heartbeat as an out-of-process change, and the full reload
 -- rebuilt the firewall's nft table each time.
 M.last_written = nil
+
+-- nil: state.json is owner-only (0600). A group name: 0660 with that group,
+-- for the --bootstrap-adopt account (install.sh), which runs syswrapper
+-- set-adopt as a non-root member of group "openuf" and must read the file
+-- before rewriting it. inform.lua and syswrapper set it from conf.lua's
+-- bootstrap_adopt_user.
+M.share_group = nil
+M.SHARE_GROUP = "openuf"
+
+M._open    = io.open
+M._execute = os.execute
+
+local pid_cache
+local function pid()
+	if not pid_cache then
+		local f = io.open("/proc/self/stat", "r")
+		local line = f and f:read("*l")
+		if f then f:close() end
+		-- No /proc off Linux (the dev box): the table address is unique
+		-- within this process, which is all a test needs.
+		pid_cache = line and line:match("^(%d+)") or tostring({}):match("(%x+)$") or "x"
+	end
+	return pid_cache
+end
+
+-- chmod 600 first, so a failed chgrp leaves the file owner-only, never wider.
+local function restrict(path)
+	local q = "'" .. path .. "'"
+	local cmd = "chmod 600 " .. q
+	local g = M.share_group
+	if type(g) == "string" and g:find("^[%w_%-]+$") then
+		cmd = cmd .. " && chgrp " .. g .. " " .. q .. " && chmod 660 " .. q
+	end
+	local r = M._execute(cmd .. " 2>/dev/null")
+	return r == true or r == 0
+end
+
 function M.save(st)
-	local tmp = M._state_file .. ".tmp"
-	local f = io.open(tmp, "w")
+	local tmp = M._state_file .. ".tmp." .. pid()
+	local f = M._open(tmp, "w")
 	if not f then
 		local dir = M._state_file:match("^(.*)/[^/]+$")
 		if dir then os.execute("mkdir -p '" .. dir .. "'") end
-		f = io.open(tmp, "w")
+		f = M._open(tmp, "w")
 		if not f then
 			error("state.save: cannot write to " .. tmp)
 		end
 	end
+	if not restrict(tmp) then
+		io.stderr:write("state: cannot restrict the mode of " .. tmp .. "\n")
+	end
 	local body = cjson.encode(st)
-	f:write(body)
-	f:close()
+	local wrote, werr = f:write(body)
+	local closed, cerr = f:close()
+	if not wrote or not closed then
+		os.remove(tmp)
+		error("state.save: cannot write " .. tmp .. ": " .. tostring(werr or cerr))
+	end
 	local ok, err = os.rename(tmp, M._state_file)
 	if not ok then
 		os.remove(tmp)

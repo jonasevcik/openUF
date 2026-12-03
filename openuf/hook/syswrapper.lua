@@ -27,17 +27,19 @@ local state
 -- for inform_url. inform.lua and announce.lua honour the option too, so the
 -- three processes that touch state.json agree on where it is; before this none
 -- of them did and the option was documentation only.
-local function conf_state_file(dir)
+local function conf_string(dir, key)
 	local f = io.open(dir .. "conf.lua", "r")
 	if not f then return nil end
 	local src = f:read("*a")
 	f:close()
 	for line in src:gmatch("[^\n]+") do
-		local v = line:match('^%s*state_file%s*=%s*"([^"]+)"')
+		local v = line:match('^%s*' .. key .. '%s*=%s*"([^"]+)"')
 		if v then return v end
 	end
 	return nil
 end
+
+local function conf_state_file(dir) return conf_string(dir, "state_file") end
 
 -- Allow the state module path to be injected for testing
 local function load_state()
@@ -49,8 +51,15 @@ local function load_state()
 		if f then
 			f:close()
 			state = dofile(p)
-			local sf = conf_state_file(p:match("^(.*/)") or "")
+			local dir = p:match("^(.*/)") or ""
+			local sf = conf_state_file(dir)
 			if sf then state._state_file = sf end
+			-- The bootstrap account reads state.json before it rewrites it,
+			-- so a save from here keeps the file shared with its group, as
+			-- the daemon's do (inform.lua's _set_state_sharing).
+			if conf_string(dir, "bootstrap_adopt_user") then
+				state.share_group = state.SHARE_GROUP
+			end
 			return state
 		end
 	end
@@ -283,4 +292,5 @@ return {
 	is_url   = is_url,
 	_set_state = function(s) state = s end,
 	_conf_state_file = conf_state_file,
+	_conf_string = conf_string,
 }

@@ -5218,6 +5218,23 @@ return {
 		end
 	},
 	{
+		name = "inform: state.json is shared with the bootstrap group only when the account is configured",
+		fn = function()
+			local sm = inform._state
+			local orig = sm.share_group
+			inform._set_state_sharing({config = {bootstrap_adopt_user = "ubnt"}})
+			local on = sm.share_group
+			inform._set_state_sharing({config = {}})
+			local off = sm.share_group
+			inform._set_state_sharing(nil)
+			local none = sm.share_group
+			sm.share_group = orig
+			assert_eq(on, "openuf", "install.sh's group for the ubnt account")
+			assert_nil(off, "no account: owner-only")
+			assert_nil(none, "no cfg: owner-only")
+		end
+	},
+	{
 		name = "inform: _sync_bootstrap_account is a no-op without a configured user",
 		fn = function()
 			local calls = {}

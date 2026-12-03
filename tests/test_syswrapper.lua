@@ -243,6 +243,26 @@ return {
 		end
 	},
 	{
+		name = "syswrapper: conf.lua's bootstrap_adopt_user is read as text, a commented one is not",
+		fn = function()
+			-- It decides whether syswrapper's save keeps state.json readable
+			-- by the bootstrap account's group (state.lua's share_group).
+			local dir = "/tmp/openuf_test_conf3_" .. tostring(os.time()) .. "/"
+			os.execute("mkdir -p '" .. dir .. "'")
+			local f = io.open(dir .. "conf.lua", "w")
+			f:write('config = {\n\t-- bootstrap_adopt_user = "decoy",\n\tbootstrap_adopt_user = "ubnt",\n}\n')
+			f:close()
+			local got = sw._conf_string(dir, "bootstrap_adopt_user")
+			f = io.open(dir .. "conf.lua", "w")
+			f:write('config = {\n\t-- bootstrap_adopt_user = "ubnt",\n\tbootstrap_adopt_user = nil,\n}\n')
+			f:close()
+			local off = sw._conf_string(dir, "bootstrap_adopt_user")
+			os.execute("rm -rf '" .. dir .. "'")
+			assert_eq(got, "ubnt", "the live assignment is read")
+			assert_nil(off, "nil and a commented-out line mean no account")
+		end
+	},
+	{
 		name = "syswrapper: 11k-scan leaves two due times inside the hour, spread as UniFi firmware does",
 		fn = function()
 			local FILE = "/tmp/openuf_test_sysw_scan"

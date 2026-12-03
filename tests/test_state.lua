@@ -265,13 +265,138 @@ return {
 		end
 	},
 	{
+		name = "state: a failed write or close keeps the old state.json and no temp",
+		fn = function()
+			-- A full overlay: stdio buffers the body, so ENOSPC can surface at
+			-- the write or only at the close. Either way the short temp file
+			-- must not be renamed over the good one, which load() would read
+			-- as "not adopted, default key".
+			with_tmp(function()
+				state.save({adopted = true, authkey = "f00d"})
+				local orig_open = state._open
+				for _, fail in ipairs({"write", "close"}) do
+					local opened
+					state._open = function(path, mode)
+						local real = orig_open(path, mode)
+						opened = path
+						return {
+							write = function(_, s)
+								if fail == "write" then return nil, "No space left on device" end
+								return real:write(s)
+							end,
+							close = function()
+								real:close()
+								if fail == "close" then return nil, "No space left on device" end
+								return true
+							end,
+						}
+					end
+					local ok, err = pcall(state.save, {adopted = true, authkey = "beef"})
+					state._open = orig_open
+					assert_false(ok, fail .. " failure raises")
+					assert_true(tostring(err):find("No space left", 1, true) ~= nil,
+						fail .. ": the error names the cause")
+					local left = io.open(opened, "r")
+					if left then left:close() end
+					assert_nil(left, fail .. ": the temp file is removed")
+					local st = state.load()
+					assert_true(st.adopted, fail .. ": still adopted")
+					assert_eq(st.authkey, "f00d", fail .. ": the old key survives")
+				end
+			end)
+		end
+	},
+	{
+		name = "state: the temp file is per process, not one shared name",
+		fn = function()
+			-- inform and syswrapper both save; with one shared ".tmp" one
+			-- process's truncate-and-write could be renamed in by the other.
+			with_tmp(function()
+				local orig_open, seen = state._open, nil
+				state._open = function(path, mode)
+					seen = path
+					return orig_open(path, mode)
+				end
+				local ok, err = pcall(state.save, {adopted = false})
+				state._open = orig_open
+				assert_true(ok, tostring(err))
+				local suffix = seen:sub(#TMP + 1)
+				assert_true(suffix:find("^%.tmp%.%w+$") ~= nil,
+					"temp name carries a process id, got " .. tostring(suffix))
+			end)
+		end
+	},
+	{
+		name = "state: state.json is restricted before the authkey is written",
+		fn = function()
+			with_tmp(function()
+				local orig_open, orig_exec = state._open, state._execute
+				local events = {}
+				state._execute = function(cmd)
+					events[#events + 1] = "exec:" .. cmd
+					return orig_exec(cmd)
+				end
+				state._open = function(path, mode)
+					local real = orig_open(path, mode)
+					return {
+						write = function(_, s)
+							events[#events + 1] = "write"
+							return real:write(s)
+						end,
+						close = function() return real:close() end,
+					}
+				end
+				local ok, err = pcall(state.save, {adopted = true, authkey = "f00d"})
+				state._open, state._execute = orig_open, orig_exec
+				assert_true(ok, tostring(err))
+				assert_eq(#events, 2, "one command, one write")
+				assert_true(events[1]:find("^exec:chmod 600 '") ~= nil,
+					"owner-only by default, got " .. events[1])
+				assert_nil(events[1]:find("chgrp", 1, true), "no group without the bootstrap account")
+				assert_eq(events[2], "write", "the body goes into an already-restricted file")
+
+				-- The real mode, read back after the rename.
+				local h = io.popen("ls -l '" .. TMP .. "'")
+				local line = h:read("*l") or ""
+				h:close()
+				assert_eq(line:sub(1, 10), "-rw-------", "state.json ends up 0600")
+			end)
+		end
+	},
+	{
+		name = "state: with the bootstrap account the file is 0660 to its group, 0600 if chgrp fails",
+		fn = function()
+			with_tmp(function()
+				local orig_exec, cmd = state._execute, nil
+				state._execute = function(c) cmd = c return 0 end
+				state.share_group = state.SHARE_GROUP
+				local ok, err = pcall(state.save, {adopted = false})
+				local cmd1 = cmd
+				state.share_group = "bad; rm -rf /"
+				local ok2 = pcall(state.save, {adopted = false})
+				local cmd2 = cmd
+				state.share_group, state._execute = nil, orig_exec
+				assert_true(ok and ok2, tostring(err))
+				local q = "'" .. TMP:gsub("%p", "%%%0") .. "%.tmp%.%w+'"
+				-- chmod 600 FIRST: a chgrp that fails stops the chain with the
+				-- file owner-only, never wider.
+				assert_true(cmd1:find("^chmod 600 " .. q .. " && chgrp openuf " .. q
+					.. " && chmod 660 " .. q .. " 2>/dev/null$") ~= nil,
+					"0600, then group openuf, then 0660, got " .. tostring(cmd1))
+				assert_true(cmd2:find("^chmod 600 " .. q .. " 2>/dev/null$") ~= nil,
+					"a group name that is not a plain word is ignored, got " .. cmd2)
+			end)
+		end
+	},
+	{
 		name = "state: save replaces the file atomically and leaves no temp behind",
 		fn = function()
 			with_tmp(function()
 				state.save({adopted = true, authkey = "f00d"})
-				local tmp = io.open(TMP .. ".tmp", "r")
-				if tmp then tmp:close() end
-				assert_nil(tmp, "the sibling temp file is renamed away, not left behind")
+				local h = io.popen("ls '" .. TMP .. "'.tmp* 2>/dev/null")
+				local left = h:read("*a")
+				h:close()
+				assert_eq(left, "", "the sibling temp file is renamed away, not left behind")
 
 				-- The observable half of writing via rename(2): replacing a
 				-- file needs permission on the DIRECTORY, not on the file. The

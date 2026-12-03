@@ -252,6 +252,10 @@ case "$ACTION" in
 
 		# Create state directory
 		mkdir -p "$STATE_DIR"
+		# An older install left state.json (the authkey) world-readable. The
+		# daemon's next save fixes the mode; this covers the time until then.
+		# The group bits stay: the bootstrap account may read through them.
+		[ -f "$STATE_DIR/state.json" ] && chmod o= "$STATE_DIR/state.json"
 
 		# Keep the device's identity across a firmware upgrade.
 		# sysupgrade preserves /etc/config and a short built-in list; it knows
@@ -462,9 +466,11 @@ case "$ACTION" in
 				# the file itself, not just the directory. Pre-create it
 				# group-writable so this works regardless of which side
 				# (root or ubnt) writes to it first and thereafter.
+				# 0660, not 0664: it holds the authkey. state.lua keeps this
+				# mode and group on every save (its share_group).
 				[ -f "$STATE_DIR/state.json" ] || : > "$STATE_DIR/state.json"
 				chgrp "$BA_GID" "$STATE_DIR/state.json"
-				chmod 664 "$STATE_DIR/state.json"
+				chmod 660 "$STATE_DIR/state.json"
 
 				# Tell the running daemon this account exists and should be
 				# locked/unlocked to track adopted state.

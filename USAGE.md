@@ -448,11 +448,18 @@ and `syswrapper.sh` all read, so all three agree on one file. Change it before
 adoption: moving it afterwards leaves the authkey behind and the controller
 stops recognising the device.
 
-It is written through a sibling `.tmp` and renamed into place, so an
-interrupted write can never leave a half-file behind. That matters because a
-`state.json` that will not parse is read as "start from defaults" — the device
-comes back up unadopted, with the well-known key. If that ever happens it is
-announced on stderr rather than passed off as a fresh install.
+It is written to a per-process `state.json.tmp.<pid>` and renamed into place
+only when the write and the close both succeeded, so a power cut or a full
+overlay never leaves a half-file behind: the save fails and the old file stays.
+That matters because a `state.json` that will not parse is read as "start from
+defaults" — the device comes back up unadopted, with the well-known key. If
+that ever happens it is announced on stderr rather than passed off as a fresh
+install.
+
+The file holds the authkey, so it is `0600`, or `0660` with group `openuf` when
+`bootstrap_adopt_user` is set (that account reads it before `set-adopt` rewrites
+it). Every save sets the mode before the key is written. An older install left
+it `0644`; re-running `install.sh install` removes the world bits at once.
 
 
 ```json
