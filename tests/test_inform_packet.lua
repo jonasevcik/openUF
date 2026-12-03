@@ -28,6 +28,10 @@ inform._sysconf = {parse = function() return nil end, apply = function() return 
 -- And the guest portal (nft, a listening socket); guest tests stub their own.
 inform._guestportal._exec = function() return 0 end
 inform._guestportal.listen = function() return {close = function() end} end
+-- And the address: the dev machine has no eth1, and a heartbeat with no
+-- address sends no inform. The address tests swap the real one back in.
+local real_read_ip = inform._read_ip
+inform._read_ip = function() return "192.0.2.10" end
 
 -- Deterministic IV for the TEST FILE's own crypto instance -- affects only
 -- tests that call crypto.* directly (e.g. the zlib round-trip). inform's
@@ -4910,12 +4914,15 @@ return {
 			-- os.exit(1) on this test process if the broadcast send errors --
 			-- either way this test would visibly hang or the whole suite
 			-- would abort if the suppression regresses.
-			local prev = OPENUF_TEST_MODE
+			local prev, prev_ann = OPENUF_TEST_MODE, inform._announce
+			inform._announce = nil  -- not kept from an earlier test: really load it
 			OPENUF_TEST_MODE = nil  -- simulate real (non-test) execution
 			local st = {}
 			local ok = pcall(inform._populate_net_info, st, nil)
 			local restored = OPENUF_TEST_MODE
 			OPENUF_TEST_MODE = prev
+			assert_true(inform._announce ~= nil, "announce.lua was loaded")
+			inform._announce = prev_ann
 			assert_true(ok, "_populate_net_info did not error/exit with OPENUF_TEST_MODE unset")
 			assert_true(restored == nil, "OPENUF_TEST_MODE restored to its prior (unset) value after the call")
 		end
@@ -6598,6 +6605,109 @@ return {
 				inform._rrm_tick, io.stderr =
 				orig.build_json, orig.uci, orig.reload, orig.rrm, orig.stderr
 			assert_eq(open_passes, 0, "the pass is closed even on the error path")
+		end
+	},
+	{
+		name = "inform: no inform while the AP has no address, then the first heartbeat after it has one",
+		fn = function()
+			-- UniFi firmware's mcad waits on /var/run/ipready.br0 rather than
+			-- inform with 0.0.0.0, and reads br0's address for every inform.
+			-- Read once at startup, a daemon that beat the DHCP lease reported
+			-- 0.0.0.0 for its whole life, and a renewal that moved the
+			-- address was never seen.
+			local orig = {
+				build_json = inform.build_json, build_packet = inform.build_packet,
+				http_post = inform.http_post, parse_packet = inform.parse_packet,
+				handle_response = inform.handle_response, uci = inform._ucihelper,
+				reload = inform._reload_if_changed, rrm = inform._rrm_tick,
+				read_ip = inform._read_ip, sched = inform._sched_resync,
+				stderr = io.stderr,
+			}
+			local log = {}
+			io.stderr = {write = function(_, m) log[#log + 1] = m end}
+			inform._reload_if_changed = function(_, _, last) return last end
+			inform._rrm_tick = function() return false end
+			local pass_open = false
+			inform._ucihelper = {
+				begin_pass = function() pass_open = true end,
+				end_pass   = function() pass_open = false end,
+			}
+			local resyncs = 0
+			inform._sched_resync = function() resyncs = resyncs + 1 end
+			local reported
+			inform.build_json = function(st) reported = st.ip; return "{}" end
+			inform.build_packet = function() return "pkt" end
+			local posts = 0
+			inform.http_post = function() posts = posts + 1; return "body" end
+			inform.parse_packet = function() return '{"_type":"noop"}' end
+			inform.handle_response = function() return false end
+			local addr
+			inform._read_ip = function() return addr end
+			local ok, err = pcall(function()
+				local ctx = {interval = 10, backoff = 10}
+				local st = {inform_url = "http://unifi:8080/inform", ip = "192.0.2.7"}
+
+				assert_eq(inform._tick(st, nil, nil, ctx), 10, "no address: the normal cadence")
+				assert_eq(posts, 0, "and no inform")
+				assert_nil(st.ip, "the address read at startup is gone with it")
+				assert_false(pass_open, "the tick's lookup pass is closed on the early return")
+				assert_eq(resyncs, 1, "the local resyncs still run")
+				assert_eq(#log, 1, "the wait is logged")
+				assert_true(log[1]:find("waiting for an IPv4 address on eth1", 1, true) ~= nil, log[1])
+				assert_eq(inform._tick(st, nil, nil, ctx), 10, "still none")
+				assert_eq(posts, 0, "still no inform")
+				assert_eq(#log, 1, "logged once per wait, not per heartbeat")
+
+				addr = "192.0.2.3"
+				assert_eq(inform._tick(st, nil, nil, ctx), 10, "the address arrived")
+				assert_eq(posts, 1, "the next heartbeat informs")
+				assert_eq(reported, "192.0.2.3", "with the new address")
+				assert_true(log[2]:find("address 192.0.2.3", 1, true) ~= nil, tostring(log[2]))
+
+				inform._tick(st, nil, nil, ctx)
+				assert_eq(#log, 2, "an unchanged address is not logged again")
+
+				addr = "192.0.2.4"
+				inform._tick(st, nil, nil, ctx)
+				assert_eq(reported, "192.0.2.4", "a renewal that moved it is reported at once")
+				assert_eq(posts, 3, "every heartbeat with an address informs")
+
+				-- A read that throws is not proof of no address.
+				inform._read_ip = function() error("boom") end
+				inform._tick(st, nil, nil, ctx)
+				assert_eq(posts, 4, "a failed read still informs")
+				assert_eq(reported, "192.0.2.4", "with the last address")
+			end)
+			io.stderr = orig.stderr
+			inform.build_json, inform.build_packet, inform.http_post,
+				inform.parse_packet, inform.handle_response, inform._ucihelper,
+				inform._reload_if_changed, inform._rrm_tick, inform._read_ip,
+				inform._sched_resync =
+				orig.build_json, orig.build_packet, orig.http_post,
+				orig.parse_packet, orig.handle_response, orig.uci,
+				orig.reload, orig.rrm, orig.read_ip, orig.sched
+			if not ok then error(err, 0) end
+		end
+	},
+	{
+		name = "inform: _read_ip asks announce once loaded, for lan_cpueth, as a dotted string",
+		fn = function()
+			local orig = inform._announce
+			local asked = {}
+			inform._announce = {get_ip = function(iface)
+				asked[#asked + 1] = iface
+				if iface == "eth0" then return {192, 0, 2, 9} end
+				return nil
+			end}
+			local ok, err = pcall(function()
+				assert_eq(real_read_ip({net = {lan_cpueth = "eth0"}}), "192.0.2.9", "formatted")
+				assert_nil(real_read_ip({net = {lan_cpueth = "eth2"}}), "none on eth2")
+				assert_nil(real_read_ip(nil), "nor on the eth1 default")
+				assert_eq(table.concat(asked, " "), "eth0 eth2 eth1", "asks the configured port")
+				assert_true(inform._load_announce() == inform._announce, "the loaded module is kept")
+			end)
+			inform._announce = orig
+			if not ok then error(err, 0) end
 		end
 	},
 	{

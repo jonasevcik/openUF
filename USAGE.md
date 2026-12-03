@@ -1934,6 +1934,7 @@ grep -o '"mac":"[^"]*"' /etc/openuf/state.json # openUF's identity
 |---|---|
 | Device doesn't appear in UniFi Discover, or WiFiman's Discovery tab lists it without model or name | `announce.lua` not running (`l2_announce = false` turns it off, responder included), or UDP port 10001 blocked. A failed listener bind is logged once (`announce: cannot listen on udp/10001`) and the broadcast carries on |
 | Controller shows device as "Disconnected" | `inform.lua` not running, or wrong `inform_url` |
+| Controller shows device as "Disconnected", and the log says `inform: waiting for an IPv4 address on <port> or its bridge` | No inform goes out while the device has no IPv4 address on `dev.conf.net.lan_cpueth` or the bridge it belongs to, as on UniFi firmware. Normal for a few seconds at boot while DHCP runs; if it stays, check `ip -4 addr` and that `lan_cpueth` names the port in the management bridge. The next heartbeat after an address arrives informs, and logs `inform: address <ip>` |
 | Adoption fails with SSH error | SSH not reachable from controller, or root password not set — run `passwd root` on the device, or reinstall with `--bootstrap-adopt` |
 | Device stays stuck at "Adopting" forever | No AES-GCM backend — `lua-openssl` missing or built without AEAD support. The CLI `openssl-util` fallback is CBC-only and will not work (see § 1) |
 | Controller rejects device ("firmware incompatible") | Adjust `fw.ver` in `ufmodel/u6iw.lua` |

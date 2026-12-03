@@ -1809,7 +1809,8 @@ Everything openUF sends. Names were audited against the controller's own Device 
 |---|---|
 | `_type` | `"state"` |
 | `default`, `state` | `not adopted`; `2` connected / `0` unadopted |
-| `mac`, `serial`, `model`, `platform`, `hostname`, `ip` | `serial` is the MAC with colons stripped |
+| `mac`, `serial`, `model`, `platform`, `hostname` | `serial` is the MAC with colons stripped |
+| `ip` | The IPv4 address of `lan_cpueth`, or of the bridge it is enslaved to, read for every inform. With no address no inform goes out: `mcad` waits on `/var/run/ipready.br0` ("Waiting for IP") the same way (firmware-confirmed for U7LR 6.8.2), never reporting `0.0.0.0` |
 | `inform_url`, `cfgversion`, `uptime`, `time` | |
 | **`version`** | **Bare firmware version only — never model-prefixed.** See below. |
 | `required_version`, `bootrom_version`, `country_code` | `bootrom_version` has no counterpart anywhere in the device schema (closest is `boot_time`, a timestamp). A UAP does send it: `mcad` fills it from the `ubootver=` line of `/proc/ubnthal/system.info`, the U-Boot version (firmware-confirmed for 4.0.15). Whether the controller reads it is unknown, so openUF keeps sending its emulated value. |

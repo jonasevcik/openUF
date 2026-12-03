@@ -204,12 +204,23 @@ end
 -- So: try the port, then the bridge it is a member of, before giving up.
 --
 -- Which netdev holds the address is remembered (M._holder) for HOLDER_TTL
--- seconds, so announce's 10 s tick asks one `ip` instead of walking the
--- whole chain again -- four forks on a swconfig trunk. When the remembered
--- netdev has no address any more, the chain is walked again at once.
+-- seconds, so a walk asks one `ip` instead of the whole chain again -- four
+-- forks on a swconfig trunk. When the remembered netdev has no address any
+-- more, the chain is walked again at once.
+--
+-- And the answer itself is remembered against the text of
+-- /proc/net/fib_trie (M._last), which inform reads every heartbeat: adding
+-- or removing an IPv4 address adds or removes its /32 LOCAL entry there, and
+-- a netdev going down drops its routes, so an unchanged trie means an
+-- unchanged answer and no fork at all. 0.2 ms for the 515-byte trie on the
+-- Archer C5, against about 8 ms for one `ip`. No address is never
+-- remembered: a fork that failed reads the same as an address that is not
+-- there yet, and the caller waits on it.
 M.HOLDER_TTL = 300
 M._holder = nil   -- {iface = <asked>, dev = <holds the address>, at = <M._now()>}
 M._now = os.time
+M.FIB_TRIE = "/proc/net/fib_trie"
+M._last = nil     -- {iface = <asked>, trie = <fib_trie text>, ip = <byte table>}
 
 -- The bridge a netdev is enslaved to, or nil.
 local function master_of(iface)
@@ -243,8 +254,7 @@ local function candidates(iface)
 	return c
 end
 
-function M.get_ip(iface)
-	iface = iface or "eth0"
+local function walk(iface)
 	local h, now = M._holder, M._now()
 	if h and h.iface == iface and now - h.at >= 0 and now - h.at < M.HOLDER_TTL then
 		local ip = ipv4_of(h.dev)
@@ -259,6 +269,23 @@ function M.get_ip(iface)
 		end
 	end
 	return nil
+end
+
+function M.get_ip(iface)
+	iface = iface or "eth0"
+	-- Read BEFORE the walk: an address that changes between the two leaves a
+	-- trie that differs from the next read, never one that matches it.
+	local trie = M._read_file(M.FIB_TRIE)
+	local l = M._last
+	if l and trie and l.iface == iface and l.trie == trie then
+		return {l.ip[1], l.ip[2], l.ip[3], l.ip[4]}
+	end
+	M._last = nil
+	local ip = walk(iface)
+	if ip and trie then
+		M._last = {iface = iface, trie = trie, ip = {ip[1], ip[2], ip[3], ip[4]}}
+	end
+	return ip
 end
 
 -- Injectable: command execution that captures stdout (same seam convention

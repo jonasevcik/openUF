@@ -4797,9 +4797,9 @@ function M.handle_response(json_str, st, cfg)
 	if _type == "setdefault" then
 		-- Controller requested factory reset.  Reset state on disk and in-memory.
 		io.stderr:write("inform: controller requested factory reset\n")
-		-- mac/ip/hostname are populated once at M.run() startup by
-		-- _populate_net_info and never persisted to state.json -- preserve them
-		-- across the reset rather than losing the device's identity mid-run.
+		-- mac/hostname are read at M.run() startup by _populate_net_info (ip
+		-- again every heartbeat) and never persisted to state.json -- preserve
+		-- them across the reset rather than losing the device's identity mid-run.
 		local mac, ip, hostname = st.mac, st.ip, st.hostname
 		local prev = {}
 		for k, v in pairs(st) do prev[k] = v end
@@ -5892,7 +5892,9 @@ end
 
 -- ─── Main loop ───────────────────────────────────────────────────────────────
 
--- Populate st.mac / st.ip using announce.lua's get_mac/get_ip helpers.
+-- announce.lua, loaded once and kept: its get_ip remembers its answer
+-- between heartbeats (announce.lua M._last), and _require_sibling would
+-- otherwise re-parse the file on every call.
 --
 -- _require_sibling dofile()s announce.lua fresh every call (dofile, unlike
 -- require, never caches), which re-runs its self-executing "script entry
@@ -5903,12 +5905,51 @@ end
 -- does e.g. on a docker bridge network that disallows UDP broadcast -- call
 -- os.exit(1) and kill the whole inform process before the actual inform loop
 -- ever runs. Suppress it for the duration of just this reuse-only dofile.
-function M._populate_net_info(st, cfg)
+M._announce = nil
+function M._load_announce()
+	if M._announce then return M._announce end
 	local prev_test_mode = OPENUF_TEST_MODE
 	OPENUF_TEST_MODE = true
 	local ok_ann, announce = pcall(_require_sibling, "announce")
 	OPENUF_TEST_MODE = prev_test_mode
-	if not ok_ann then return end
+	if not ok_ann then return nil end
+	M._announce = announce
+	return announce
+end
+
+-- The IPv4 address of dev.conf.net.lan_cpueth, or of the bridge it is
+-- enslaved to, as a dotted string, or nil while it has none.
+function M._read_ip(cfg)
+	local announce = M._load_announce()
+	if not announce then return nil end
+	local ip = announce.get_ip(cfg and cfg.net and cfg.net.lan_cpueth or "eth1")
+	return ip and string.format("%d.%d.%d.%d", ip[1], ip[2], ip[3], ip[4]) or nil
+end
+
+-- st.ip again, every heartbeat, as UniFi firmware reads br0's address each
+-- time it builds an inform. Read once at startup it stayed whatever the
+-- daemon saw then: 0.0.0.0 on every inform when the service started before
+-- the DHCP lease arrived, the old address after a renewal moved it. Returns
+-- whether there is an address; logs each change and the start of a wait.
+function M._refresh_ip(st, cfg)
+	local ip = M._read_ip(cfg)
+	if ip ~= st.ip then
+		if ip then
+			io.stderr:write("inform: address " .. ip .. "\n")
+		else
+			io.stderr:write("inform: waiting for an IPv4 address on "
+				.. tostring(cfg and cfg.net and cfg.net.lan_cpueth or "eth1")
+				.. " or its bridge; no inform until it has one\n")
+		end
+		st.ip = ip
+	end
+	return ip ~= nil
+end
+
+-- Populate st.mac / st.ip / st.hostname at startup.
+function M._populate_net_info(st, cfg)
+	local announce = M._load_announce()
+	if not announce then return end
 
 	local iface = cfg and cfg.net and cfg.net.lan_cpueth or "eth1"
 	local mac_tbl = announce.get_mac(iface)
@@ -5918,11 +5959,7 @@ function M._populate_net_info(st, cfg)
 			mac_tbl[1], mac_tbl[2], mac_tbl[3],
 			mac_tbl[4], mac_tbl[5], mac_tbl[6])
 	end
-	local ip_tbl = announce.get_ip(iface)
-	if ip_tbl then
-		st.ip = string.format("%d.%d.%d.%d",
-			ip_tbl[1], ip_tbl[2], ip_tbl[3], ip_tbl[4])
-	end
+	st.ip = M._read_ip(cfg)
 	-- Without this the payload's top-level hostname fell back to "openUF"
 	-- for every device (the doc comments always claimed hostname was
 	-- populated here, but only mac/ip ever were). Feature-detected so an
@@ -6002,8 +6039,8 @@ function M._reload_if_changed(st, cfg, last_mtime)
 	local was_adopted = st.adopted
 	local prev = {}
 	for k, v in pairs(st) do prev[k] = v end
-	-- mac/ip/hostname are populated once at M.run() startup and never
-	-- persisted to state.json -- preserve them across the reload.
+	-- mac/hostname are read at M.run() startup (ip again every heartbeat)
+	-- and never persisted to state.json -- preserve them across the reload.
 	local mac, ip, hostname = st.mac, st.ip, st.hostname
 	local fresh = M._state.load()
 	for k in pairs(st) do st[k] = nil end
@@ -7008,6 +7045,17 @@ function M._tick(st, cfg, ufhw, ctx)
 	pcall(M._block_resync, st)
 	pcall(M._sched_resync, st)
 	pcall(M._rrbguard_tick)
+
+	-- No address, no inform: UniFi firmware's mcad waits on
+	-- /var/run/ipready.br0 ("Waiting for IP", firmware-confirmed for U7LR
+	-- 6.8.2) rather than tell the controller it is at 0.0.0.0. Everything
+	-- above is local and keeps running; the cadence stays, so the inform
+	-- goes out on the first heartbeat after the address arrives.
+	local ok_ip, has_ip = pcall(M._refresh_ip, st, cfg)
+	if ok_ip and not has_ip then
+		if ufuci and ufuci.end_pass then pcall(ufuci.end_pass) end
+		return ctx.interval
+	end
 
 	-- Reported as spectrum_scanning = true by this inform; swept below.
 	local spectrum_due = M._spectrum_pending
