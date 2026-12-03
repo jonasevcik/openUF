@@ -717,6 +717,7 @@ nothing and pushes nothing, with no error beyond the form itself.
 | `wpa` | WPA protocol version (`2`/`3`). Stays `2` even for a WPA2/WPA3 transition WLAN. |
 | `wpa.psk` | Passphrase |
 | `wpa.key.<k>.mgmt` | AKM set (`WPA-PSK`, `SAE`, …). **This**, not `wpa`, is what distinguishes SAE. |
+| `security` | Read only when no `wpa.key.<k>.mgmt` is present. A value beginning `wep` (`wep64`/`wep128`) is WEP, which the firmware builds after the OWE-only check (`wpa3.support` on, `wpa3.transition` explicitly off); any other value is open (`ubntbox`, firmware-confirmed for U7LR 6.8.2). openUF skips a WEP WLAN with a log line: OpenWrt's hostapd has no WEP, and it must not come up open. |
 | `pmf.status` / `pmf.mode` | 802.11w. `mode` is `0`\|`1`\|`2` (disabled/optional/required), 1:1 onto hostapd's `ieee80211w`. On this madwifi model, **WPA2/WPA3 transition intent is carried entirely by these fields** — dropping them silently collapses mixed mode to plain WPA2. |
 | `pmf.cipher` | `AES-128-CMAC`. Not translated — hostapd's default BIP group-mgmt cipher already is this. |
 | `ft.status` | Fast Roaming (802.11r) for the WLAN. No `mobility_domain`/`r0kh`/`r1kh` on the wire: UniFi firmware derives the mobility domain on the AP from the SSID, and openUF does the same (`ucihelper.derive_mobility_domain()`). The key-holder secret is `iapp_key`. |
@@ -2002,6 +2003,11 @@ a client joining with a VLAN key and landing on that VLAN.
 aaa.<n>.wpa.key.1.mgmt=OWE        (no aaa.<n>.wpa, no psk; pmf.status/pmf.mode as for any WLAN)
 wireless.<n>.authmode=0
 ```
+
+The firmware also builds an OWE-only BSS from a WLAN with **no** key management when
+`wpa3.support=enabled` arrives with `wpa3.transition=disabled`; an absent `wpa3.transition`
+defaults to on there, which leaves the WLAN open (`ubntbox`, firmware-confirmed for U7LR
+6.8.2). openUF applies the same rule.
 
 With `wpa3_transition=true`, each radio gets **two** VAPs with the same SSID, linked both ways
 by `owe_devname`: the oHgVgY generator duplicates the WLAN, sets hide_ssid, and adds

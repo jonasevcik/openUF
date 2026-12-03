@@ -3276,12 +3276,31 @@ function M._parse_wifi_system_cfg(sys_raw)
 		local wpa3_support    = _wire_bool(a["wpa3.support"])
 		local wpa3_transition = _wire_bool(a["wpa3.transition"])
 
+		-- A WLAN with no key management at all is WEP, Enhanced Open or open,
+		-- in the firmware's order (ubntbox, firmware-confirmed for U7LR 6.8.2):
+		-- wpa3.support with wpa3.transition explicitly off is an OWE-only BSS
+		-- (an ABSENT transition counts as on, so that one stays open); then
+		-- aaa.<n>.security beginning "wep" is WEP; anything else is open.
+		-- WEP is the one openUF cannot build: OpenWrt's hostapd is compiled
+		-- without it ("unsupported WEP parameter"), and it must not come up as
+		-- an open network instead, so it is skipped and logged.
+		local owe_only = akm == "" and not is_enterprise
+			and wpa3_support == true and wpa3_transition == false
+		local is_wep = akm == "" and not is_enterprise and not owe_only
+			and type(a.security) == "string" and a.security:sub(1, 3) == "wep"
+		if is_wep and w.ssid then
+			io.stderr:write(("inform: skipping WLAN %q -- it is WEP (security=%s), "
+				.. "which OpenWrt's hostapd cannot run, and it must not come up "
+				.. "as an open network\n"):format(w.ssid, a.security))
+		end
+
 		if w.ssid and w.parent and (not is_enterprise or radius) and not radius_psk_only
+				and not is_wep
 				and not mac_auth_broken
 				and not (a.devname and owe_hidden_half[a.devname]) then
 			local security = "open"
-			-- Enhanced Open: the akm is the only marker. It carries no
-			-- aaa.<n>.wpa and no psk. The pmf.* keys that do come along
+			-- Enhanced Open: marked by the OWE akm, or by owe_only above. It
+			-- carries no aaa.<n>.wpa and no psk. The pmf.* keys that do come along
 			-- cannot reach hostapd: OpenWrt's ap.uc forces ieee80211w=2 on
 			-- an OWE BSS and writes 0 on the open transition BSS.
 			if is_enterprise then
@@ -3302,7 +3321,8 @@ function M._parse_wifi_system_cfg(sys_raw)
 				else
 					security = "wpa2-enterprise"
 				end
-			elseif owe_transition or (a.wpa == nil and akm:find("OWE", 1, true)) then
+			elseif owe_transition or owe_only
+					or (a.wpa == nil and akm:find("OWE", 1, true)) then
 				security = "owe"
 			elseif a.wpa == "2" or a.wpa == "3" then
 				local has_sae = akm:find("SAE", 1, true) ~= nil

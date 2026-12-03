@@ -3693,6 +3693,43 @@ return {
 		end
 	},
 	{
+		name = "inform packet: a WLAN with no akm is OWE, WEP (skipped) or open, in the firmware's order",
+		fn = function()
+			local logged = {}
+			local function parse(extra)
+				local sys_cfg = "aaa.1.ssid=s\n" .. extra
+					.. "wireless.1.ssid=s\nwireless.1.parent=radio0\n"
+				local real = io.stderr
+				io.stderr = {write = function(_, m) logged[#logged + 1] = m end}
+				local _, vt = inform._parse_wifi_system_cfg(sys_cfg)
+				io.stderr = real
+				return vt
+			end
+			local on, off = "aaa.1.wpa3.support=enabled\n", "aaa.1.wpa3.transition=disabled\n"
+			local vt = parse(on .. off)
+			assert_eq(#vt, 1, "wpa3.support + transition off: built")
+			assert_eq(vt[1].security, "owe", "... as an OWE-only BSS")
+			assert_nil(vt[1].owe_transition, "not a transition pair")
+			assert_eq(parse(on)[1].security, "open",
+				"an absent wpa3.transition counts as on: open, as the firmware does")
+			assert_eq(parse(on .. "aaa.1.wpa3.transition=enabled\n")[1].security, "open",
+				"transition on: open")
+			assert_eq(parse(on .. off .. "aaa.1.security=wep128\n")[1].security, "owe",
+				"OWE-only is decided before WEP")
+			logged = {}
+			assert_eq(#parse("aaa.1.security=wep128\n"), 0, "WEP: skipped, never built open")
+			assert_eq(#parse("aaa.1.security=wep64\n"), 0, "wep64 too")
+			assert_eq(#logged, 2, "each WEP skip is logged")
+			assert_eq(parse("aaa.1.security=open\n")[1].security, "open", "security=open: open")
+			assert_eq(parse("aaa.1.security=bogus\n")[1].security, "open",
+				"an unknown security value stays open, as the firmware does")
+			assert_eq(parse("")[1].security, "open", "no security key at all: open")
+			local sae = parse("aaa.1.wpa=2\naaa.1.wpa.key.1.mgmt=SAE\naaa.1.security=wep128\n" .. on .. off)
+			assert_eq(#sae, 1, "a key management overrides a stray WEP value")
+			assert_eq(sae[1].security, "wpa3", "... and builds the WPA path")
+		end
+	},
+	{
 		name = "inform packet: _parse_wifi_system_cfg wpa=2 without any key.mgmt stays wpa2",
 		fn = function()
 			local sys_cfg = "aaa.1.ssid=openuf-test\naaa.1.wpa=2\n"
