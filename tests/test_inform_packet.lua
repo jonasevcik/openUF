@@ -5102,6 +5102,79 @@ return {
 		end
 	},
 	{
+		name = "inform packet: a native zlib result over HTTP_MAX_RESPONSE is refused, not parsed",
+		fn = function()
+			-- A host with a Lua zlib binding decompresses natively; that output
+			-- gets the same bound as the pure-Lua inflater's, and an oversized
+			-- one raises rather than falling back to inflate the bomb again.
+			local o_zlib = package.loaded.zlib
+			local out = string.rep("x", 2000)
+			package.loaded.zlib = { decompress = function() return out end }
+			local ok, err = pcall(function()
+				local fresh = dofile("openuf/inform.lua")
+				fresh._crypto = inform._crypto
+				fresh.HTTP_MAX_RESPONSE = 1999
+				local st = sample_state()
+				local ct = crypto.aes_cbc_encrypt(st.authkey, FIXED_IV, "anything")
+				local function u32(n)
+					return string.char(math.floor(n/16777216)%256, math.floor(n/65536)%256,
+						math.floor(n/256)%256, n%256)
+				end
+				local pkt = MAGIC .. u32(1) .. "\170\187\204\221\238\255"
+					.. string.char(0, 3) .. FIXED_IV .. u32(1) .. u32(#ct) .. ct
+				local ok1, err1 = pcall(fresh.parse_packet, pkt, st)
+				fresh.HTTP_MAX_RESPONSE = 2000
+				return { ok1, err1, fresh.parse_packet(pkt, st) }
+			end)
+			package.loaded.zlib = o_zlib
+			if not ok then error(err, 0) end
+			assert_false(err[1], "one byte over the bound raises")
+			assert_true(tostring(err[2]):find("over 1999 bytes", 1, true) ~= nil, "and says why")
+			assert_eq(err[3], out, "at the bound the payload is kept")
+		end
+	},
+	{
+		name = "inform: http_post stops reading a response past HTTP_MAX_RESPONSE",
+		fn = function()
+			-- An endless or huge response grew the read buffer until the AP
+			-- ran out of memory. The count includes the final partial read.
+			local function run(chunks, max)
+				local o_sock, o_max, o_hp = package.loaded.socket, inform.HTTP_MAX_RESPONSE, inform._http_post
+				local reads, closed = 0, 0
+				local tcp = {
+					settimeout = function() end, connect = function() return 1 end,
+					send = function() return 1 end, close = function() closed = closed + 1 end,
+					receive = function()
+						reads = reads + 1
+						if reads > 1000 then return nil, "closed", "" end  -- stop the old code
+						local c = chunks(reads)
+						if c then return c end
+						return nil, "closed", "TAIL"
+					end,
+				}
+				package.loaded.socket = { tcp = function() return tcp end }
+				inform.HTTP_MAX_RESPONSE, inform._http_post = max, nil
+				local ok, resp, err = pcall(inform.http_post, "http://192.0.2.10:8080/inform", "body")
+				package.loaded.socket, inform.HTTP_MAX_RESPONSE, inform._http_post = o_sock, o_max, o_hp
+				assert_true(ok, tostring(resp))
+				return resp, err, reads, closed
+			end
+			local resp, err, reads, closed = run(function() return string.rep("x", 4096) end, 16384)
+			assert_nil(resp, "no body for an endless response")
+			assert_true(tostring(err):find("over 16384 bytes", 1, true) ~= nil, "and says why: " .. tostring(err))
+			assert_eq(reads, 5, "stopped at the read that crossed the bound")
+			assert_eq(closed, 1, "and closed the socket once")
+
+			-- A body that fits only without its final partial read is refused too.
+			local head = "HTTP/1.0 200 OK\r\n\r\n"
+			local function one(n) if n == 1 then return head .. string.rep("b", 10) end end
+			resp, err = run(one, #head + 13)
+			assert_nil(resp, "the partial tail counts toward the bound")
+			resp, err = run(one, #head + 14)
+			assert_eq(resp, string.rep("b", 10) .. "TAIL", "at the bound the body comes back whole")
+		end
+	},
+	{
 		name = "inform packet: parse_packet errors on snappy-compressed response",
 		fn = function()
 			-- Build a raw packet with FLAG_SNAPPY (0x04) set

@@ -31,6 +31,11 @@ encrypted inform, and the AP firmware does the same ("only support encrypted dat
 plain-HTTP path push a `setparam` without the key; `parse_packet` raises and the tick waits
 its normal interval.
 
+**A response is bounded at 1 MiB**, both as read off the socket and as decompressed
+(`inform.HTTP_MAX_RESPONSE`, `inflate.MAX_OUTPUT`); anything larger is a failed inform. A full
+config push is a few KB. This is openUF's own bound, with no firmware analog: before adoption
+the key is the public default, so anyone on the path could otherwise send a zlib bomb.
+
 **HTTP status of the inform POST.** 200 carries the answer. Anything else is a failed
 inform: the wait doubles from the current cadence up to 60 s (or the controller's own
 interval, if longer). Two statuses are special:

@@ -140,23 +140,40 @@ end
 
 -- ─── Block inflation ─────────────────────────────────────────────────────────
 
-local function inflate_block(bs, lithuff, disthuff, out)
+-- Largest output inflated, in bytes: the same bound inform.lua puts on a whole
+-- uncompressed response. A full config push is a few KB. DEFLATE expands up
+-- to ~1000x, and before adoption the key is the public default, so without a
+-- bound a few hundred bytes from anyone on the inform path fill the AP's RAM
+-- (this inflater keeps one table slot, 16 bytes on a 32-bit AP, per byte).
+M.MAX_OUTPUT = 1024 * 1024
+
+local function too_big()
+	error("inflate: output over " .. M.MAX_OUTPUT .. " bytes -- refused")
+end
+
+-- `n` is the output length so far, carried instead of `#out`: the cap check
+-- costs one compare per symbol and no table-length lookup per byte.
+local function inflate_block(bs, lithuff, disthuff, out, n, max)
 	while true do
 		local sym = decode_sym(bs, lithuff)
 		if sym == 256 then
-			return
+			return n
 		elseif sym < 256 then
-			out[#out + 1] = char(sym)
+			if n >= max then too_big() end
+			n = n + 1
+			out[n] = char(sym)
 		else
 			sym = sym - 256              -- 1-based into LEN_BASE
 			local length = LEN_BASE[sym] + bs.getbits(LEN_EXTRA[sym])
 			local dsym   = decode_sym(bs, disthuff) + 1
 			local dist   = DIST_BASE[dsym] + bs.getbits(DIST_EXTRA[dsym])
-			local start  = #out - dist + 1
+			local start  = n - dist + 1
 			if start < 1 then error("inflate: distance too far back") end
+			if n + length > max then too_big() end
 			for i = 0, length - 1 do
-				out[#out + 1] = out[start + i]   -- overlap-safe (appends as it reads)
+				out[n + 1 + i] = out[start + i]   -- overlap-safe (appends as it reads)
 			end
+			n = n + length
 		end
 	end
 end
@@ -197,7 +214,7 @@ end
 -- Inflate a raw DEFLATE stream (RFC 1951). Returns the decompressed string.
 function M.inflate(data)
 	local bs  = bitstream(data)
-	local out = {}
+	local out, n, max = {}, 0, M.MAX_OUTPUT
 	repeat
 		local bfinal = bs.getbit()
 		local btype  = bs.getbits(2)
@@ -205,13 +222,17 @@ function M.inflate(data)
 			bs.align()
 			local len  = bs.getbyte() + bs.getbyte() * 256
 			bs.getbyte(); bs.getbyte()          -- NLEN (one's complement, unchecked)
-			for _ = 1, len do out[#out + 1] = char(bs.getbyte()) end
+			if n + len > max then too_big() end
+			for _ = 1, len do
+				n = n + 1
+				out[n] = char(bs.getbyte())
+			end
 		elseif btype == 1 then
 			local lit, dist = fixed_tables()
-			inflate_block(bs, lit, dist, out)
+			n = inflate_block(bs, lit, dist, out, n, max)
 		elseif btype == 2 then
 			local lit, dist = read_dynamic_tables(bs)
-			inflate_block(bs, lit, dist, out)
+			n = inflate_block(bs, lit, dist, out, n, max)
 		else
 			error("inflate: reserved block type 3")
 		end

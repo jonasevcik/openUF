@@ -182,4 +182,54 @@ return {
 				"and names the reason")
 		end
 	},
+	{
+		name = "inflate: output past MAX_OUTPUT is refused in every block type",
+		fn = function()
+			-- A zlib bomb: 113 bytes that expand to 100 000. Before any
+			-- adoption the controller key is the public default, so anyone on
+			-- the inform path can send one, and the pure-Lua inflater keeps
+			-- one table slot (16 bytes on the 32-bit APs) per output byte.
+			-- Regenerate: zlib.compress(b"a" * 100000, 9).hex()
+			local bomb = unhex("78daedc13101000000c2a0aceb5fc21a1e40010000000000"
+				.. string.rep("00", 91) .. "af0679660b4d")
+			assert_eq(#inflate.zlib_decompress(bomb), 100000, "under the cap it inflates")
+			-- Stored block: bfinal=1 btype=0, LEN 5000, NLEN, 5000 bytes.
+			local stored = string.char(0x01, 0x88, 0x13, 0x77, 0xec) .. string.rep("b", 5000)
+			local o_max = inflate.MAX_OUTPUT
+			inflate.MAX_OUTPUT = 4096
+			local ok_b, err_b = pcall(inflate.zlib_decompress, bomb)
+			local ok_s, err_s = pcall(inflate.inflate, stored)
+			inflate.MAX_OUTPUT = 100000
+			local bomb_exact = #inflate.zlib_decompress(bomb)     -- ends on a match
+			inflate.MAX_OUTPUT = 5000
+			local stored_exact = #inflate.inflate(stored)
+			-- The dynamic fixture: literals and matches, cut off mid-way.
+			inflate.MAX_OUTPUT = 100
+			local ok_d, err_d = pcall(inflate.zlib_decompress, unhex(DYN_Z))
+			inflate.MAX_OUTPUT = #dyn_plain()
+			local exact = inflate.zlib_decompress(unhex(DYN_Z))
+			-- Literals only (Z_HUFFMAN_ONLY, fixed block), one byte short and
+			-- exactly long enough. Regenerate: zlib.compressobj(9, zlib.DEFLATED,
+			-- 15, 9, zlib.Z_HUFFMAN_ONLY) over b"openUF literals".
+			local lits = unhex("7801cb2f48cd0b7553c8c92c492d4acc2906002da205ce")
+			assert_eq(btype(lits), 1, "fixture is still a fixed-Huffman block")
+			inflate.MAX_OUTPUT = 14
+			local ok_l, err_l = pcall(inflate.zlib_decompress, lits)
+			inflate.MAX_OUTPUT = 15
+			local lit_exact = inflate.zlib_decompress(lits)
+			inflate.MAX_OUTPUT = o_max
+			assert_false(ok_l, "a literal past the cap is refused")
+			assert_true(tostring(err_l):find("output over 14 bytes", 1, true) ~= nil, "and says why")
+			assert_eq(lit_exact, "openUF literals", "literals up to the cap are kept")
+			assert_false(ok_b, "the bomb (matches) is refused")
+			assert_true(tostring(err_b):find("output over 4096 bytes", 1, true) ~= nil, "and says why")
+			assert_false(ok_s, "an oversized stored block is refused")
+			assert_true(tostring(err_s):find("output over 4096 bytes", 1, true) ~= nil, "and says why")
+			assert_eq(bomb_exact, 100000, "a match ending exactly at the cap is kept")
+			assert_eq(stored_exact, 5000, "a stored block exactly at the cap is kept")
+			assert_false(ok_d, "a dynamic block over the cap is refused")
+			assert_true(tostring(err_d):find("output over 100 bytes", 1, true) ~= nil, "and says why")
+			assert_eq(exact, dyn_plain(), "output exactly at the cap is kept")
+		end
+	},
 }

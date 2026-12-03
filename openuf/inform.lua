@@ -554,7 +554,16 @@ function M.parse_packet(raw, st)
 		local zlib = zlib_binding()
 		if zlib and zlib.decompress then
 			local ok_d, out = pcall(zlib.decompress, payload)
-			if ok_d and out then payload = out; done = true end
+			if ok_d and out then
+				-- Held to the same bound as the response and the pure-Lua
+				-- inflater, checked after the fact: a native binding gives
+				-- no way to stop it part-way.
+				if #out > M.HTTP_MAX_RESPONSE then
+					error("inform: decompressed response over " ..
+						M.HTTP_MAX_RESPONSE .. " bytes -- refused")
+				end
+				payload = out; done = true
+			end
 		end
 		-- ...otherwise fall back to the in-tree pure-Lua inflater (OpenWrt 25.12
 		-- ships no Lua zlib binding, so this is the normal path there).
@@ -5770,6 +5779,12 @@ end
 
 -- ─── HTTP POST ───────────────────────────────────────────────────────────────
 
+-- Largest inform response read, headers included, and largest payload it may
+-- decompress to (inflate.lua's MAX_OUTPUT is the same number). A full config
+-- push is a few KB; this is a bound on a runaway or hostile peer, not a size
+-- any controller sends.
+M.HTTP_MAX_RESPONSE = 1024 * 1024
+
 -- POST a binary payload to the inform URL.
 -- Returns the raw response body or nil, error_msg.
 function M.http_post(url, body)
@@ -5836,15 +5851,21 @@ function M.http_post(url, body)
 	-- always smaller than one read, so the body lives entirely in that `partial`
 	-- third value — it must be captured or every response is silently lost
 	-- ("HTTP nil") and adoption never completes.
-	local response = {}
+	-- `got` bounds it: a peer that never stops sending would otherwise grow
+	-- this until the AP runs out of memory.
+	local response, got, max = {}, 0, M.HTTP_MAX_RESPONSE
 	while true do
 		local chunk, recv_err, partial = tcp:receive(4096)
-		if chunk then
-			response[#response + 1] = chunk
-		else
-			if partial and #partial > 0 then
-				response[#response + 1] = partial
+		chunk = chunk or partial
+		if chunk and #chunk > 0 then
+			got = got + #chunk
+			if got > max then
+				tcp:close()
+				return nil, "response over " .. max .. " bytes -- dropped"
 			end
+			response[#response + 1] = chunk
+		end
+		if recv_err then
 			if recv_err ~= "closed" then
 				tcp:close()
 				return nil, "recv error: " .. tostring(recv_err)
