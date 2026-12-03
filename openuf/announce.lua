@@ -425,7 +425,10 @@ function M._serve_requests(udpl, cfg, interval, socket)
 		local readable = socket.select({udpl}, nil, remaining)
 		if readable and readable[1] then
 			local data, ip, port = udpl:receivefrom()
-			if data and ip then
+			-- Under 2 bytes there is no version/command to key on (and
+			-- tostring() of a missing byte raises): dropped, as mcad drops
+			-- an "invalid discover packet".
+			if data and ip and #data >= 2 then
 				local now = socket.gettime()
 				local key = ip .. "/" .. tostring(data:byte(1)) .. "." .. tostring(data:byte(2))
 				local last = M._last_reply[key]

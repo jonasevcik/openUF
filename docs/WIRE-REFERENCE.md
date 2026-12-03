@@ -136,7 +136,9 @@ request's command byte. No version-2 handler exists in that build, so the AP sid
 **openUF** (`announce.lua`, `reply_for` / `_serve_requests`): listens on IPv4 UDP 10001 for
 the daemon's life under `l2_announce`; answers `01 00 00 00` with `01 00`, `02 08 00 00`
 with `02 09`, and `01 04 00 06 <own mac>` with `01 04` (firmware-only, not seen on a UCG);
-ignores everything else, including its own broadcast. One reply per asker address **and
+ignores everything else, including its own broadcast, and drops a datagram under 2 bytes
+before keying on version and command, as `mcad` logs and drops an "invalid discover packet"
+(U7LR 6.8.2); such a datagram used to crash `announce`. One reply per asker address **and
 request type** per 0.5 s — the app sends both probes back to back from one address and
 port, so a limit keyed on the address alone answered only one of the two and cost an AP the
 app's "AP" badge.

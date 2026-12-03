@@ -652,6 +652,34 @@ return {
 		end
 	},
 	{
+		name = "announce: _serve_requests drops 0- and 1-byte datagrams and keeps serving",
+		fn = function()
+			local now = 0
+			local queue = {
+				{"", "192.0.2.50", 40001},
+				{string.char(1), "192.0.2.50", 40002},
+				{string.char(1, 0, 0, 0), "192.0.2.50", 40003},
+			}
+			local sent = {}
+			local udpl = {
+				receivefrom = function() local q = table.remove(queue, 1); return q[1], q[2], q[3] end,
+				sendto = function(_, data, ip, port) sent[#sent + 1] = {data, ip, port}; return 1 end,
+			}
+			local fake = {
+				gettime = function() now = now + 0.01; return now end,
+				select = function() if #queue > 0 then return {udpl} end; now = now + 100; return {} end,
+			}
+			local saved_refresh, saved_last = announce._refresh, announce._last_reply
+			announce._refresh = function(c) return c end
+			announce._last_reply = {}
+			local ok, err = pcall(announce._serve_requests, udpl, sample_cfg(), 10, fake)
+			announce._refresh, announce._last_reply = saved_refresh, saved_last
+			assert_true(ok, "short datagrams must not raise: " .. tostring(err))
+			assert_eq(#sent, 1, "only the real request is answered")
+			assert_eq(sent[1][3], 40003, "the request after the short ones")
+		end
+	},
+	{
 		name = "announce: the discovery multicast group is joined on the LAN address, once, and again when the address moves",
 		fn = function()
 			local calls = {}
