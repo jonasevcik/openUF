@@ -23,6 +23,13 @@
 	connect_request_port, both JSON strings, sent while the port is non-zero.
 	A changed address triggers an inform at once, and so does a 0x8888
 	packet. Neither checks the sender or the transaction id.
+
+	Every send resolves the host again (U7LR 6.8.2 mcad: "resolve url for
+	STUN", through a DNS cache that honours the TTL) and, when that fails,
+	uses the last address that resolved ("use cached dns record"). openUF
+	has no TTL to read, so a name costs one lookup per send (7 ms on the
+	Archer C5); an IPv4 literal costs none, because LuaSocket's toip would
+	send a reverse lookup for it.
 ]]--
 
 local M = {}
@@ -87,7 +94,9 @@ end
 
 function M.close(c)
 	if c.sock then pcall(c.sock.close, c.sock) end
-	c.sock, c.ip, c.mapped_ip, c.mapped_port = nil, nil, nil, nil
+	-- c.ip, the last address the name resolved to, outlives the socket:
+	-- a re-initialised socket still has it to fall back on.
+	c.sock, c.mapped_ip, c.mapped_port = nil, nil, nil
 	c.next_send = nil
 end
 
@@ -102,6 +111,7 @@ function M.sync(c, url, active)
 	end
 	if c.url ~= url then
 		M.close(c)
+		if host ~= c.host then c.ip = nil end
 		c.url, c.host, c.port = url, host, port
 	end
 	if not c.sock then
@@ -115,27 +125,44 @@ function M.sync(c, url, active)
 	return true
 end
 
--- Send the Binding Request when due. now is in seconds.
+local function is_ipv4(s)
+	return type(s) == "string" and s:find("^%d+%.%d+%.%d+%.%d+$") ~= nil
+end
+
+-- The server's address for this send: the literal itself, a fresh lookup
+-- of the name, or the last address the name resolved to when the lookup
+-- fails. nil, err when it has never resolved.
+local function resolve(c)
+	if is_ipv4(c.host) then return c.host end
+	local dns = c.socket.dns
+	local ok, ip = false, nil
+	if dns then ok, ip = pcall(dns.toip, c.host) end
+	if ok and is_ipv4(ip) then
+		c.ip = ip
+		return ip
+	end
+	if c.ip then return c.ip, "cannot resolve " .. tostring(c.host) .. ", using " .. c.ip end
+	return nil, "cannot resolve " .. tostring(c.host)
+end
+
+-- Send the Binding Request when due. now is in seconds. The second return
+-- is a failure to report: a send can succeed and still carry one, when it
+-- went to the last good address because the lookup failed.
 function M.send_due(c, now)
 	if not c.sock or (c.next_send and now < c.next_send) then return false end
-	if not c.ip then
-		local ip = c.socket.dns and c.socket.dns.toip(c.host)
-		if not ip then
-			c.next_send = now + M.RETRY
-			return false, "cannot resolve " .. tostring(c.host)
-		end
-		c.ip = ip
+	local ip, warn = resolve(c)
+	if not ip then
+		c.next_send = now + M.RETRY
+		return false, warn
 	end
 	local req = M.request()
-	local n, err = c.sock:sendto(req, c.ip, c.port)
+	local n, err = c.sock:sendto(req, ip, c.port)
 	if n ~= #req then
-		-- Re-resolve on the next try, as the firmware does after a failure.
-		c.ip = nil
 		c.next_send = now + M.RETRY
 		return false, err
 	end
 	c.next_send = now + M.INTERVAL
-	return true
+	return true, warn
 end
 
 -- Read what is queued. Returns wake: true when the controller asked for an

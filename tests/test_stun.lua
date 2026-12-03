@@ -29,7 +29,9 @@ local function fake_socket(opts)
 	local f = {sent = {}, queue = {}, opened = 0, closed = 0}
 	f.dns = {toip = function(host)
 		f.resolved = (f.resolved or 0) + 1
-		if opts.no_dns then return nil, "host not found" end
+		if opts.no_dns or f.dns_down then return nil, "host not found" end
+		if f.dns_throws then error("resolver crashed") end
+		if f.dns_answer then return f.dns_answer end
 		return host == "ctrl.example" and "192.0.2.10" or host
 	end}
 	f.udp = function()
@@ -130,14 +132,14 @@ return {
 			assert_false(stun.send_due(c, 129), "not before 30 s")
 			assert_true(stun.send_due(c, 130), "at 30 s")
 			assert_eq(#f.sent, 2, "two sent")
-			assert_eq(f.resolved, 1, "resolved once")
+			assert_eq(f.resolved, 2, "the name resolved again for each send, as the firmware does")
 			-- Same URL again: the same socket.
 			stun.sync(c, "stun://ctrl.example:3478/", true)
 			assert_eq(f.opened, 1, "no reopen")
 		end
 	},
 	{
-		name = "stun: a failed send or resolve retries in 5 s and re-resolves",
+		name = "stun: a failed send, or a name that never resolved, retries in 5 s",
 		fn = function()
 			local f = fake_socket({send_fails = true})
 			local c = stun.new(f)
@@ -147,7 +149,7 @@ return {
 			assert_eq(err, "network unreachable", "says why")
 			assert_false(stun.send_due(c, 104), "waits 5 s")
 			stun.send_due(c, 105)
-			assert_eq(f.resolved, 2, "re-resolved after the failure")
+			assert_eq(f.resolved, 2, "re-resolved on the retry")
 			f = fake_socket({no_dns = true})
 			c = stun.new(f)
 			stun.sync(c, "stun://ctrl.example:3478/", true)
@@ -156,6 +158,66 @@ return {
 			assert_true(err:find("ctrl.example", 1, true) ~= nil, "names the host")
 			assert_eq(#f.sent, 0, "nothing sent")
 			assert_eq(c.next_send, 105, "retry in 5 s")
+		end
+	},
+	{
+		name = "stun: a failed lookup falls back to the last address the name resolved to",
+		fn = function()
+			local f = fake_socket()
+			local c = stun.new(f)
+			stun.sync(c, "stun://ctrl.example:3478/", true)
+			assert_true(stun.send_due(c, 100), "resolved and sent")
+			f.dns_down = true
+			local ok, warn = stun.send_due(c, 130)
+			assert_true(ok, "DNS down: still sent (U7LR 'use cached dns record')")
+			assert_eq(f.sent[2].to, "192.0.2.10:3478", "to the last good address")
+			assert_true(warn:find("ctrl.example", 1, true) and warn:find("192.0.2.10", 1, true),
+				"says it could not resolve and where it sent instead")
+			assert_eq(c.next_send, 160, "a normal 30 s wait, not the 5 s retry")
+			f.dns_down, f.dns_throws = nil, true
+			assert_true(stun.send_due(c, 160), "a resolver that raises is a failed lookup too")
+			assert_eq(f.sent[3].to, "192.0.2.10:3478", "last good again")
+			f.dns_throws, f.dns_answer = nil, "not-an-address"
+			stun.send_due(c, 190)
+			assert_eq(f.sent[4].to, "192.0.2.10:3478", "an answer that is no IPv4 address is a failure")
+			f.dns_answer = "192.0.2.11"
+			ok, warn = stun.send_due(c, 220)
+			assert_true(ok and warn == nil, "resolved again: no complaint")
+			assert_eq(f.sent[5].to, "192.0.2.11:3478", "the name moved: the next send follows it")
+			-- A re-initialised socket keeps the address to fall back on.
+			f.queue = {{err = "connection refused"}}
+			stun.receive(c)
+			stun.sync(c, "stun://ctrl.example:3478/", true)
+			f.dns_down = true
+			stun.send_due(c, 250)
+			assert_eq(f.sent[6].to, "192.0.2.11:3478", "after a socket error")
+			-- So does leaving and re-entering management on the same host...
+			stun.sync(c, "stun://ctrl.example:3478/", false)
+			stun.sync(c, "stun://ctrl.example:3478/", true)
+			assert_true(stun.send_due(c, 260), "after selfrun")
+			assert_eq(f.sent[7].to, "192.0.2.11:3478", "same host, same fallback")
+			-- ...but another host never inherits it.
+			stun.sync(c, "stun://other.example:3478/", true)
+			ok = stun.send_due(c, 270)
+			assert_false(ok, "a new name that never resolved sends nothing")
+			assert_eq(#f.sent, 7, "nothing to the old host's address")
+			assert_eq(c.next_send, 275, "and retries in 5 s")
+		end
+	},
+	{
+		name = "stun: an IPv4 literal is used as it is, with no lookup",
+		fn = function()
+			-- LuaSocket's toip sends a reverse (PTR) query for a literal:
+			-- 3.7 ms on the Archer C5, every send.
+			local f = fake_socket({no_dns = true})
+			local c = stun.new(f)
+			stun.sync(c, "stun://192.0.2.4:3478/", true)
+			local ok, warn = stun.send_due(c, 100)
+			assert_true(ok, "sent")
+			assert_eq(warn, nil, "no complaint")
+			assert_eq(f.sent[1].to, "192.0.2.4:3478", "to the literal")
+			stun.send_due(c, 130)
+			assert_eq(f.resolved, nil, "the resolver was never asked")
 		end
 	},
 	{

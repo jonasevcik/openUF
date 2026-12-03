@@ -2436,13 +2436,20 @@ rest zero (the simulator variant puts a MAC at offset 4).
   Nothing checks the sender or the transaction id.
 - The inform carries `connect_request_ip` (`json_string`) and `connect_request_port`
   (`sprintf "%d"`, then `json_string`) while the stored port is non-zero.
+- Every send resolves the host again ("resolve url for STUN", through a DNS cache that honours
+  the TTL); a failed lookup falls back to the last record ("use cached dns record"), and only a
+  total failure switches the next try between IPv4 and IPv6 (U7LR 6.8.2 mcad). Nothing counts
+  unanswered requests.
 
 **openUF** (`openuf/stun.lua`) sends the same request on the same timing, but only while
 adopted and not in selfrun (fewer than 3 unanswered informs, the firmware's state 3 boundary).
 `stun_url` is persisted in `state.json`, because setparam is not re-sent after a restart. The
 socket is read inside the inform loop's idle wait, so a connection request or a changed mapping
 ends the wait at once, and a burst of queued packets is drained by one read into one inform.
-Difference: openUF ignores an IPv6 mapping, because its socket is IPv4-only.
+A name is looked up on every send and a failed lookup sends to the last address it resolved to;
+an IPv4 literal is used as it is (LuaSocket's `toip` would send a reverse query for it).
+Differences: openUF has no TTL to honour, so a name costs one lookup per send (7 ms on the Archer
+C5), and it ignores an IPv6 mapping and never tries IPv6, because its socket is IPv4-only.
 
 Live-confirmed on both APs against the real UCG Ultra: after a Force Provision the controller
 recorded `connect_request_ip`/`connect_request_port` matching each AP's own socket (ports
