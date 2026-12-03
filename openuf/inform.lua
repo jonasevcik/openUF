@@ -7002,6 +7002,9 @@ function M._tick(st, cfg, ufhw, ctx)
 	pcall(M._guest_wg_resync, st)
 	pcall(M._hairpin_resync)
 	pcall(M._usteer_filter_resync)
+	-- The blocker's rules for the VAPs of a radio netifd finished bringing
+	-- up after the ruleset was built (a push's `wifi reload`, boot).
+	if ufuci and ufuci.blocker_resync then pcall(ufuci.blocker_resync) end
 	pcall(M._block_resync, st)
 	pcall(M._sched_resync, st)
 	pcall(M._rrbguard_tick)
@@ -7168,7 +7171,9 @@ function M.run(cfg, ufhw)
 	--
 	-- pcall'd because it reaches ubus for each VAP's live netdev name: no
 	-- radios, no wifi up yet, no ubus at all are ordinary outcomes on a board
-	-- openUF has never provisioned, and none of them may stop the daemon.
+	-- openUF has never provisioned, and none of them may stop the daemon. A
+	-- VAP whose radio netifd has not brought up yet gets its rules from the
+	-- heartbeat's blocker_resync once it has.
 	if M._ucihelper and M._ucihelper.reapply_runtime_rules then
 		local ok_rt, err_rt = pcall(M._ucihelper.reapply_runtime_rules)
 		if not ok_rt then

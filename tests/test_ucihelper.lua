@@ -114,6 +114,15 @@ local function silently(fn)
 	io.stderr = real
 	if not ok then error(err, 0) end
 end
+-- The same, handing back fn's result.
+local function silently_ret(fn)
+	local real = io.stderr
+	io.stderr = {write = function() end}
+	local ok, res = pcall(fn)
+	io.stderr = real
+	if not ok then error(res, 0) end
+	return res
+end
 
 local function with_ucihelper(fn)
 	local m = new_mock_uci()
@@ -138,6 +147,8 @@ local function with_ucihelper(fn)
 	ucihelper._bcfilter, ucihelper._shaper, ucihelper.get_ifnames_for_vap =
 		orig_bcf, orig_shaper, orig_ifnames_vap
 	ucihelper._phy_caps_cache = nil
+	ucihelper._bcfilt_wanted, ucihelper._bcfilt_radios = false, nil
+	ucihelper.end_pass()
 	if not ok then error(err, 2) end
 end
 
@@ -1451,6 +1462,170 @@ return {
 				ucihelper.get_ifnames_for_vap = function() return {} end
 				assert_eq(ucihelper.reapply_runtime_rules(), 0, "unresolvable vap is skipped")
 				assert_eq(#bc, 0, "no rule is built without a netdev name")
+			end)
+		end
+	},
+	{
+		name = "ucihelper: settled_radios lists the radios netifd finished setting up",
+		fn = function()
+			with_ucihelper(function()
+				-- The fields netifd's wireless-device.uc status() reports.
+				ucihelper._popen = function() return [[{
+					"radio1": {"up": true, "pending": false, "interfaces": []},
+					"radio0": {"up": true, "pending": false, "interfaces": []},
+					"radio2": {"up": false, "pending": false, "interfaces": []}}]] end
+				local r, p = ucihelper.settled_radios()
+				assert_eq(r, "radio0 radio1", "up radios, sorted; a down one is left out")
+				assert_eq(p, false, "nothing pending")
+				ucihelper._popen = function() return [[{
+					"radio0": {"up": true, "pending": false},
+					"radio1": {"up": false, "pending": true}}]] end
+				r, p = ucihelper.settled_radios()
+				assert_eq(r, "radio0", "a radio being set up is not settled")
+				assert_eq(p, true, "and says so")
+				ucihelper._popen = function() return "" end
+				r, p = ucihelper.settled_radios()
+				assert_eq(r, "", "no answer: nothing settled")
+				assert_eq(p, false, "and nothing known to be pending")
+			end)
+		end
+	},
+	{
+		-- netifd brings a reloaded radio up asynchronously and lists its VAPs
+		-- with no netdev until hostapd has them, so the ruleset apply_config
+		-- builds right after `wifi reload` misses them. The heartbeat adds them
+		-- once netifd says the radio is up, and stays quiet otherwise.
+		name = "ucihelper: blocker_resync adds the VAPs of a radio netifd finished after the push",
+		fn = function()
+			with_ucihelper(function()
+				local function status(r0, ifname)
+					return '{"radio0": {"up": ' .. (r0 == "up" and "true" or "false")
+						.. ', "pending": ' .. (r0 == "setup" and "true" or "false")
+						.. ', "interfaces": [{"section": "openuf_radio0_corp", '
+						.. '"config": {"ssid": "corp", "mode": "ap"}'
+						.. (ifname and (', "ifname": "' .. ifname .. '"') or "") .. '}]}}'
+				end
+				local live, calls = status("setup", nil), 0
+				ucihelper._popen = function(cmd)
+					if cmd:find("network.wireless status", 1, true) then calls = calls + 1 end
+					return live
+				end
+				-- Counted from the reload on: what apply_config read before it
+				-- is not what the rules are built from.
+				ucihelper._run_cmd = function(cmd)
+					if cmd == "wifi reload" then calls = 0 end
+					return true
+				end
+				local builds = {}
+				ucihelper._bcfilter = {reconcile = function(r) builds[#builds + 1] = r end}
+
+				ucihelper.apply_config({radio_table = {}, vap_table = {
+					{ssid = "corp", radio = "radio0", security = "wpa2",
+					 x_passphrase = "hunter22", bcfilt_enabled = true},
+				}}, nil)
+				assert_eq(#builds, 1, "built after the reload")
+				assert_eq(#builds[1], 0, "with no rule: the radio is still being set up")
+				assert_eq(calls, 1, "the netdevs and the settled radios share one netifd answer")
+				assert_eq(ucihelper._ws_pass, false, "apply_config closes the pass it opened")
+
+				local function tick()
+					ucihelper.begin_pass()
+					local r = ucihelper.blocker_resync()
+					ucihelper.end_pass()
+					return r
+				end
+				assert_eq(silently_ret(tick), false, "still pending: wait")
+				live = status("up", "phy0-ap0")
+				assert_eq(silently_ret(tick), true, "radio up: rebuild")
+				assert_eq(#builds, 2, "one more build")
+				assert_eq(builds[2][1] and builds[2][1].ifname, "phy0-ap0", "now on the VAP's netdev")
+				calls = 0
+				assert_eq(silently_ret(tick), false, "settled and unchanged: nothing to do")
+				assert_eq(calls, 1, "for one netifd answer, the one the heartbeat reads anyway")
+				assert_eq(#builds, 2, "no rebuild")
+			end)
+		end
+	},
+	{
+		-- A reload under way takes its radio's netdev names away until netifd
+		-- marks it up: a rebuild then would drop that radio's rules for the
+		-- seconds the setup takes, and build them again after.
+		name = "ucihelper: blocker_resync waits while a radio is being set up",
+		fn = function()
+			with_ucihelper(function()
+				local live = '{"radio0": {"up": true, "pending": false}, '
+					.. '"radio1": {"up": true, "pending": false}}'
+				ucihelper._popen = function() return live end
+				ucihelper.get_ifnames_for_vap = function(radio) return {radio .. "-ap"} end
+				local builds = 0
+				ucihelper._bcfilter = {reconcile = function() builds = builds + 1 end}
+				ucihelper.apply_config({radio_table = {}, vap_table = {
+					{ssid = "a", radio = "radio0", security = "wpa2",
+					 x_passphrase = "hunter22", bcfilt_enabled = true},
+					{ssid = "b", radio = "radio1", security = "wpa2",
+					 x_passphrase = "hunter22", bcfilt_enabled = true},
+				}}, nil)
+				assert_eq(ucihelper._bcfilt_radios, "radio0 radio1", "built on both")
+				live = '{"radio0": {"up": true, "pending": false}, '
+					.. '"radio1": {"up": false, "pending": true}}'
+				assert_eq(silently_ret(ucihelper.blocker_resync), false, "radio1 pending: wait")
+				assert_eq(builds, 1, "no rebuild mid-setup")
+				live = '{"radio0": {"up": true, "pending": false}, '
+					.. '"radio1": {"up": true, "pending": false}}'
+				assert_eq(silently_ret(ucihelper.blocker_resync), false,
+					"back up on the same set: nothing to do")
+			end)
+		end
+	},
+	{
+		name = "ucihelper: blocker_resync does nothing while no WLAN asks for the blocker",
+		fn = function()
+			with_ucihelper(function()
+				local calls = 0
+				ucihelper._popen = function() calls = calls + 1; return "" end
+				local builds = 0
+				ucihelper._bcfilter = {reconcile = function() builds = builds + 1 end}
+				ucihelper.get_ifnames_for_vap = function() return {} end
+				ucihelper.apply_config({radio_table = {}, vap_table = {
+					{ssid = "corp", radio = "radio0", security = "wpa2",
+					 x_passphrase = "hunter22", bcfilt_enabled = false},
+				}}, nil)
+				calls = 0
+				ucihelper._popen = function()
+					calls = calls + 1
+					return '{"radio0": {"up": true, "pending": false}}'
+				end
+				assert_eq(ucihelper.blocker_resync(), false, "nothing wanted")
+				assert_eq(calls, 0, "and netifd is not even asked")
+				assert_eq(builds, 1, "only apply_config's own build")
+			end)
+		end
+	},
+	{
+		-- At boot the daemon can start before netifd has brought wireless up:
+		-- the startup reapply finds every netdev missing, and the stamps say a
+		-- WLAN wants the blocker, so the heartbeat builds it once the radio is up.
+		name = "ucihelper: the startup reapply on unsettled wireless is completed by blocker_resync",
+		fn = function()
+			with_ucihelper(function()
+				local c = ucihelper._uci.cursor()
+				c:set("wireless", "openuf_radio0_iot", "wifi-iface")
+				c:set("wireless", "openuf_radio0_iot", "device", "radio0")
+				c:set("wireless", "openuf_radio0_iot", "ssid", "iot")
+				c:set("wireless", "openuf_radio0_iot", "openuf_mcast_suppress", "1")
+				local live = '{"radio0": {"up": false, "pending": false, "interfaces": []}}'
+				ucihelper._popen = function() return live end
+				local resolved = {}
+				ucihelper.get_ifnames_for_vap = function() return resolved end
+				local builds = {}
+				ucihelper._bcfilter = {reconcile = function(r) builds[#builds + 1] = r end}
+				assert_eq(ucihelper.reapply_runtime_rules(), 0, "nothing resolvable at boot")
+				assert_eq(silently_ret(ucihelper.blocker_resync), false, "radio still down")
+				live = '{"radio0": {"up": true, "pending": false, "interfaces": []}}'
+				resolved = {"phy0-ap0"}
+				assert_eq(silently_ret(ucihelper.blocker_resync), true, "radio up: rebuild")
+				assert_eq(builds[2][1].limit, true, "the Conservative rule is built")
+				assert_eq(silently_ret(ucihelper.blocker_resync), false, "once")
 			end)
 		end
 	},

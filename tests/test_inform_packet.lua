@@ -5540,8 +5540,12 @@ return {
 				reload = inform._reload_if_changed, rrm = inform._rrm_tick,
 				l2guard = inform._l2guard, usteer = inform._usteer, popen = u._popen,
 				l2_next = inform._l2guard_next, us_next = inform._usteer_filter_next,
-				us_built = inform._usteer_filter_built,
+				us_built = inform._usteer_filter_built, blocker_resync = u.blocker_resync,
 			}
+			-- The blocker's resync runs every tick, inside the pass, so its
+			-- netifd answer is the one the payload reads.
+			local resync_in_pass
+			u.blocker_resync = function() resync_in_pass = u._ws_pass; return false end
 			local asks = 0
 			u._popen = function(cmd)
 				if cmd:find("network.wireless status", 1, true) then
@@ -5572,6 +5576,7 @@ return {
 				inform._tick(st, nil, nil, ctx)
 				assert_eq(in_payload, "phy0-ap0", "the payload resolved its VAP")
 				assert_eq(inform._usteer_filter_built, "phy0-ap0", "the usteer resync ran")
+				assert_eq(resync_in_pass, true, "the blocker resync ran, inside the pass")
 				assert_eq(asks, 1, "one ubus call for the resyncs and the payload")
 				assert_false(u._ws_pass, "the pass ends with the payload")
 
@@ -5591,6 +5596,7 @@ return {
 			inform._l2guard, inform._usteer, u._popen = orig.l2guard, orig.usteer, orig.popen
 			inform._l2guard_next, inform._usteer_filter_next = orig.l2_next, orig.us_next
 			inform._usteer_filter_built = orig.us_built
+			u.blocker_resync = orig.blocker_resync
 			inform._ucihelper = orig.ucihelper
 			if not ok then error(err, 0) end
 		end

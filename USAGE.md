@@ -556,7 +556,7 @@ Settings carried through from the controller:
 | Pairwise cipher (`wpa.1.pairwise`, from wlanconf `wpa_enc`, REST only) | the second token of `encryption`: `psk2+gcmp`, `psk2+ccmp256`, `wpa2+gcmp`, … `CCMP` (the controller's `auto` and `ccmp`) writes no suffix, since it is the generator's own default. `gcmp-256` never arrives — the controller refuses the value. **Gated on the radio's cipher suites**, read over `ucode -l nl80211` (`iw` 6.17 prints none): a cipher the phy does not report keeps the default and logs `controller asked for pairwise cipher … -- keeping …`, because hostapd treats an unprogrammable cipher as fatal and the BSS would never come up. Where two radios serve one band the band's set is the intersection; an unknown probe never vetoes. OWE, and the 192-bit suite (which the generator pins to GCMP-256 itself), are left alone |
 | Multicast Enhancement | `multicast_to_unicast` |
 | Minimum Data Rate | per-**radio** `basic_rate` / `supported_rates` / `legacy_rates` / `beacon_rate` |
-| Multicast Suppression | nftables rules, not a hostapd option. `openuf_bcfilt`, `openuf_bcfilt_macs`, `openuf_bcfilt_bypass` and `openuf_mcast_suppress` on the section are the persisted record: the ruleset dies with a reboot, so openUF rebuilds it from those four options on every start |
+| Multicast Suppression | nftables rules, not a hostapd option. `openuf_bcfilt`, `openuf_bcfilt_macs`, `openuf_bcfilt_bypass` and `openuf_mcast_suppress` on the section are the persisted record: the ruleset dies with a reboot, so openUF rebuilds it from those four options on every start, and again once netifd has a radio up |
 | Proxy ARP | `proxy_arp` — **needs a full `wpad` build** |
 | Client Isolation | `isolate` (hostapd `ap_isolate`) |
 | Network / VLAN assignment | a per-VLAN bridge (`br-openuf<id>`) holding the tagged uplink sub-device (`eth1.<id>`), which the VAP joins — plus a `switch_vlan` trunk on swconfig boards. See below |
@@ -1413,6 +1413,13 @@ while still capping what a storm can take. It is a ceiling, not a target. If you
 needs a different one, it is the `LIMIT_RATE`/`LIMIT_BURST` pair at the top of
 `openuf/bcfilter.lua`.
 
+The rules name each VAP's netdev, and netifd reports that name only once it has finished
+setting up the radio, a few seconds after a push's `wifi reload` or at boot. A radio's VAPs
+therefore get their rules on the first heartbeat after `ubus call network.wireless status`
+shows it `up` and not `pending` (logged as `bcfilter: radios up (...) -- rebuilding`), and
+pass group traffic unfiltered until then. A WLAN its blackout schedule switches off and on
+keeps its rules, since its name does not change.
+
 This needs **`kmod-nft-bridge`**, as does the L2 hardening below. The `meta pkttype` rule
 is a bridge-family `meta` match, and `nft_meta_bridge` is a separate module that
 `nftables` does not depend on — absent from a stock filogic *and* ath79 image alike. The
@@ -1932,7 +1939,7 @@ grep -o '"mac":"[^"]*"' /etc/openuf/state.json # openUF's identity
 | Controller rejects device ("firmware incompatible") | Adjust `fw.ver` in `ufmodel/u6iw.lua` |
 | hostapd fails: "unknown configuration item 'bss_transition'" | A `wpad-basic-*` build is installed. Re-run `sh install.sh install`, or swap it by hand: `apk add wpad-mbedtls '!wpad-basic-mbedtls'` (opkg: `opkg remove wpad-basic-mbedtls && opkg install wpad-mbedtls`), then `/etc/init.d/wpad restart` |
 | SSIDs stay up after the AP's uplink cable is pulled | Expected, and what UniFi firmware does with the same config. The firmware drops its SSIDs on uplink loss only when the controller pushes `connectivity.status=enabled`, and the controller pushes that only to devices that claim wireless uplink (`wifi_caps` `0x1`). openUF can't do wireless uplink, so it gets `disabled`. See PROTOCOL-VALIDATION.md § `connectivity.*` |
-| Multicast Suppression is on in the controller but nothing is filtered | `nft list table bridge openuf_bcfilt` shows the mode: `limit rate over` rules mean Conservative, `drop` rules mean Aggressive, an empty chain means nothing arrived. An empty chain with the control on means the keys were not pushed — Force Provision, and check `uci show wireless \| grep -E "openuf_mcast_suppress\|openuf_bcfilt"`. A table with the sets and no `meta pkttype` rule is the missing `kmod-nft-bridge`, which openUF logs by name |
+| Multicast Suppression is on in the controller but nothing is filtered | `nft list table bridge openuf_bcfilt` shows the mode: `limit rate over` rules mean Conservative, `drop` rules mean Aggressive, an empty chain means nothing arrived. Rules missing for one radio's VAPs mean netifd has not finished setting it up: `ubus call network.wireless status` shows it `pending` or not `up`. An empty chain with the control on and every radio up means the keys were not pushed — Force Provision, and check `uci show wireless \| grep -E "openuf_mcast_suppress\|openuf_bcfilt"`. A table with the sets and no `meta pkttype` rule is the missing `kmod-nft-bridge`, which openUF logs by name |
 | Aggressive suppression still breaks DHCP or ARP | Check the controller actually sent the carve-out: the push must carry `wireless.<n>.bcfilt.bypass_types`, and the live rules must show four `accept` lines **above** the drop for that VAP. An older controller sends `bcfilt.status` alone, in which case the drop applies to DHCP and ARP too — Ubiquiti's documented behaviour for that control — and the DHCP server's MAC has to go on the excepted-devices list |
 | Conservative suppression drops traffic that was fine before | The ceiling is 100 packets/second with a 50-packet burst, and it is openUF's number, not the controller's — the wire sends none. Measured idle rates are 1.4–3.6 frames/s, so a site hitting it has real group-addressed volume. Raise `LIMIT_RATE`/`LIMIT_BURST` at the top of `openuf/bcfilter.lua`, or set the WLAN to Off |
 | openUF does not start; `logread` says "not starting: /usr/sbin/hostapd has no 802.11v" | Deliberate: with a `wpad-basic-*` build every controller-pushed WLAN would take its radio down, so the init script refuses and the device's own WiFi keeps working. Swap in a full build as in the row above, then `/etc/init.d/openuf start` |

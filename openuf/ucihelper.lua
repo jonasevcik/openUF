@@ -1776,7 +1776,14 @@ end
 -- contract firewall.lua keeps. (WiFi Speed Limit is per client, so it needs
 -- the stations: inform's _shaper_resync applies it every heartbeat from the
 -- openuf_ratelimit_* stamps, see shaper.lua.)
-local function reconcile_runtime(entries)
+--
+-- wanted says whether any WLAN asks for either mode, resolvable or not: it is
+-- what tells M.blocker_resync that a later rebuild is worth looking for. The
+-- radios whose VAPs the entries were resolved on are recorded with it, from
+-- the same netifd answer (see M.blocker_resync).
+local function reconcile_runtime(entries, wanted)
+	M._bcfilt_wanted = wanted and true or false
+	M._bcfilt_radios = wanted and M.settled_radios() or nil
 	local bcfilter = get_bcfilter()
 	if bcfilter then
 		local rules = {}
@@ -2625,22 +2632,34 @@ function M.apply_config(resp, cfg, opts)
 	-- after the reload: the rules key off each VAP's live netdev name, which
 	-- only exists (and can change) once netifd has brought the interfaces
 	-- back up.
-	local entries = {}
-	for _, vap in ipairs(vap_table) do
-		if vap.ssid and vap.radio then
-			-- An OWE transition VAP has two netdevs, and both get the rules.
-			for _, ifname in ipairs(M.get_ifnames_for_vap(vap.radio, vap.ssid)) do
-				entries[#entries + 1] = {
-					ifname           = ifname,
-					bcfilt_enabled   = vap.bcfilt_enabled,
-					bcfilt_macs      = vap.bcfilt_macs,
-					bcfilt_bypass    = vap.bcfilt_bypass,
-					mcast_suppressor = vap.mcast_suppressor,
-				}
+	--
+	-- netifd brings the reloaded radios back up asynchronously, and a radio
+	-- still being set up lists its VAPs with no netdev yet, so their rules
+	-- cannot be built here: M.blocker_resync adds them on the heartbeat after
+	-- netifd marks the radio up. One lookup pass, so the netdevs and the
+	-- radios recorded as settled come from the same netifd answer.
+	local own_pass = M.begin_pass()
+	local ok_bc, err_bc = pcall(function()
+		local entries, wanted = {}, false
+		for _, vap in ipairs(vap_table) do
+			if vap.ssid and vap.radio then
+				wanted = wanted or vap.bcfilt_enabled or vap.mcast_suppressor or false
+				-- An OWE transition VAP has two netdevs, and both get the rules.
+				for _, ifname in ipairs(M.get_ifnames_for_vap(vap.radio, vap.ssid)) do
+					entries[#entries + 1] = {
+						ifname           = ifname,
+						bcfilt_enabled   = vap.bcfilt_enabled,
+						bcfilt_macs      = vap.bcfilt_macs,
+						bcfilt_bypass    = vap.bcfilt_bypass,
+						mcast_suppressor = vap.mcast_suppressor,
+					}
+				end
 			end
 		end
-	end
-	reconcile_runtime(entries)
+		reconcile_runtime(entries, wanted)
+	end)
+	if own_pass then M.end_pass() end
+	if not ok_bc then error(err_bc, 0) end
 end
 
 -- Radio options only openUF writes, deleted outright on Forget, and the
@@ -2696,7 +2715,7 @@ function M.forget()
 	M._run_cmd("wifi reload")
 	M._ws_cache   = nil
 	M._pass_cache = nil
-	reconcile_runtime({})
+	reconcile_runtime({}, false)
 end
 
 -- Reapply the Multicast and Broadcast Blocker from UCI.
@@ -2714,10 +2733,14 @@ end
 -- Called at startup by inform.M.run, alongside the blocked-client and LED
 -- reconciliation, and for the same reason. Returns the number of managed VAPs
 -- it found, for the caller's log line.
-function M.reapply_runtime_rules()
+--
+-- In a lookup pass of its own unless the caller has one open (the heartbeat's
+-- M.blocker_resync), so the netdevs and the settled radios recorded with them
+-- come from one netifd answer.
+local function reapply_from_uci()
 	local uci = get_uci()
 	local cursor = uci.cursor()
-	local entries = {}
+	local entries, wanted = {}, false
 	cursor:foreach("wireless", "wifi-iface", function(s)
 		local name = s[".name"]
 		if not name or name:sub(1, #OPENUF_PREFIX) ~= OPENUF_PREFIX then return end
@@ -2725,6 +2748,7 @@ function M.reapply_runtime_rules()
 		-- teardown: the reload that disabled it took its interface, and with it
 		-- every qdisc and every nft rule that named it.
 		if s.disabled == "1" then return end
+		wanted = wanted or s.openuf_bcfilt == "1" or s.openuf_mcast_suppress == "1"
 		local ok_if, ifnames = pcall(M.get_ifnames_for_vap, s.device, s.ssid)
 		if not ok_if then return end
 		local macs = {}
@@ -2748,8 +2772,16 @@ function M.reapply_runtime_rules()
 			}
 		end
 	end)
-	reconcile_runtime(entries)
+	reconcile_runtime(entries, wanted)
 	return #entries
+end
+
+function M.reapply_runtime_rules()
+	local own_pass = M.begin_pass()
+	local ok, res = pcall(reapply_from_uci)
+	if own_pass then M.end_pass() end
+	if not ok then error(res, 0) end
+	return res
 end
 
 -- ─── Read helpers (for inform payload builder) ───────────────────────────────
@@ -2904,6 +2936,60 @@ local function wireless_status()
 	end
 	if M._ws_pass then M._ws_cache = {status = status or false} end
 	return status
+end
+
+-- The radios netifd has finished setting up, as a sorted space-joined list of
+-- their names, and whether any radio is still being set up or torn down.
+--
+-- netifd (/lib/netifd/wireless-device.uc on 25.12) resets a radio's
+-- per-interface data when it starts setting it up -- which a `wifi reload`
+-- with changed config does at once, inside the `ubus call network reload` it
+-- issues -- and re-reports each netdev name as hostapd brings it up. Its
+-- status says which state a radio is in: `pending` while setting up or
+-- tearing down, `up` once done. So a VAP's name is final only on a radio that
+-- is up and not pending, and only those are listed. An unanswered status is
+-- "", nothing settled.
+function M.settled_radios()
+	local status = wireless_status()
+	local up, pending = {}, false
+	if type(status) == "table" then
+		for name, r in pairs(status) do
+			if type(r) == "table" then
+				if r.pending then pending = true
+				elseif r.up then up[#up + 1] = name end
+			end
+		end
+	end
+	table.sort(up)
+	return table.concat(up, " "), pending
+end
+
+-- Rebuild the Multicast and Broadcast Blocker once netifd has finished
+-- bringing up a radio it had not finished when the ruleset was last built.
+--
+-- UniFi firmware applies the blocker as part of creating each VAP
+-- (ubntbox, U7LR 6.8.2): it can never be missing on a VAP that is up. Here
+-- the ruleset is built by name, and a name exists only once netifd reports it,
+-- which after a push's `wifi reload` or at boot is seconds later. Built
+-- before that, a VAP got no rule and kept none until the daemon restarted.
+--
+-- Called every heartbeat inside inform's lookup pass, it costs nothing when no
+-- WLAN asks for the blocker, and otherwise a walk over the netifd status the
+-- heartbeat reads anyway. It rebuilds only when the set of settled radios
+-- differs from the one the ruleset was built on, and never while a radio is
+-- still pending. A WLAN going down and up (wlansched.set_bss) needs no
+-- rebuild: the rules match on the netdev's name, which that keeps. Returns
+-- true when it rebuilt.
+M._bcfilt_wanted = false
+M._bcfilt_radios = nil
+function M.blocker_resync()
+	if not M._bcfilt_wanted then return false end
+	local radios, pending = M.settled_radios()
+	if pending or radios == M._bcfilt_radios then return false end
+	io.stderr:write("bcfilter: radios up (" .. (radios ~= "" and radios or "none")
+		.. ") -- rebuilding Multicast and Broadcast Blocker\n")
+	M.reapply_runtime_rules()
+	return true
 end
 
 -- The second netdev of an Enhanced Open transition section, or nil.
