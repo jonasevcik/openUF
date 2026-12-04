@@ -3029,9 +3029,12 @@ Field names from the real DTO (`OXMua`): `chassis_descr`, `chassis_id`, `local_p
 
 - `chassis_descr` comes from `chassis.descr`, **not** `chassis.name` — System Description and
   System Name are different LLDP TLVs.
-- `local_port_idx` is read from `/sys/class/net/<port>/ifindex` — this is *our own* local
-  interface, not something lldpctl reports about the neighbour, so it is a local sysfs lookup
-  rather than a protocol field. Omitted when unavailable.
+- `local_port_idx` is the `port_table` `port_idx` of the socket the neighbour was heard on: the
+  socket lldpd names (DSA), else the socket the switch's ARL learned the neighbour's MAC on
+  (swconfig, where lldpd only sees the CPU netdev). Omitted when neither names a socket. The
+  controller (10.6.106, `devmgr.o` LLDP processor) takes a wired entry whose `local_port_idx` is
+  the `is_uplink` port's as the AP's uplink and an entry on any other `port_table` index as a
+  downlink; an entry with no index is neither. A kernel ifindex here lands on an unrelated port.
 - `is_wired` is unconditionally `true` — LLDP is inherently a wired-link protocol.
 
 ### Best-effort and unverified fields

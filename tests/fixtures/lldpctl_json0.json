@@ -1,0 +1,264 @@
+{
+  "lldp": [
+    {
+      "interface": [
+        {
+          "name": "up0",
+          "via": "LLDP",
+          "rid": "1",
+          "age": "0 day, 00:00:08",
+          "chassis": [
+            {
+              "id": [
+                {
+                  "type": "mac",
+                  "value": "00:00:5e:00:53:01"
+                }
+              ],
+              "name": [
+                {
+                  "value": "b9b9494f7a63"
+                }
+              ],
+              "descr": [
+                {
+                  "value": "Peer p2"
+                }
+              ],
+              "mgmt-ip": [
+                {
+                  "value": "fe80::200:5eff:fe00:5301"
+                }
+              ],
+              "mgmt-iface": [
+                {
+                  "value": "15"
+                }
+              ],
+              "capability": [
+                {
+                  "type": "Bridge",
+                  "enabled": false
+                },
+                {
+                  "type": "Router",
+                  "enabled": true
+                },
+                {
+                  "type": "Wlan",
+                  "enabled": false
+                },
+                {
+                  "type": "Station",
+                  "enabled": false
+                }
+              ]
+            }
+          ],
+          "port": [
+            {
+              "id": [
+                {
+                  "type": "mac",
+                  "value": "00:00:5e:00:53:01"
+                }
+              ],
+              "descr": [
+                {
+                  "value": "qp2"
+                }
+              ],
+              "ttl": [
+                {
+                  "value": "120"
+                }
+              ],
+              "auto-negotiation": [
+                {
+                  "supported": false,
+                  "enabled": false,
+                  "current": [
+                    {
+                      "value": "10GbaseT - Four-pair Category 6A or better, full duplex mode only"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "up0",
+          "via": "LLDP",
+          "rid": "3",
+          "age": "0 day, 00:00:08",
+          "chassis": [
+            {
+              "id": [
+                {
+                  "type": "mac",
+                  "value": "00:00:5e:00:53:02"
+                }
+              ],
+              "name": [
+                {
+                  "value": "b9b9494f7a63"
+                }
+              ],
+              "descr": [
+                {
+                  "value": "Peer p1"
+                }
+              ],
+              "mgmt-ip": [
+                {
+                  "value": "fe80::200:5eff:fe00:5302"
+                }
+              ],
+              "mgmt-iface": [
+                {
+                  "value": "13"
+                }
+              ],
+              "capability": [
+                {
+                  "type": "Bridge",
+                  "enabled": false
+                },
+                {
+                  "type": "Router",
+                  "enabled": true
+                },
+                {
+                  "type": "Wlan",
+                  "enabled": false
+                },
+                {
+                  "type": "Station",
+                  "enabled": false
+                }
+              ]
+            }
+          ],
+          "port": [
+            {
+              "id": [
+                {
+                  "type": "mac",
+                  "value": "00:00:5e:00:53:02"
+                }
+              ],
+              "descr": [
+                {
+                  "value": "qp1"
+                }
+              ],
+              "ttl": [
+                {
+                  "value": "120"
+                }
+              ],
+              "auto-negotiation": [
+                {
+                  "supported": false,
+                  "enabled": false,
+                  "current": [
+                    {
+                      "value": "10GbaseT - Four-pair Category 6A or better, full duplex mode only"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "up1",
+          "via": "LLDP",
+          "rid": "2",
+          "age": "0 day, 00:00:08",
+          "chassis": [
+            {
+              "id": [
+                {
+                  "type": "mac",
+                  "value": "00:00:5e:00:53:03"
+                }
+              ],
+              "name": [
+                {
+                  "value": "b9b9494f7a63"
+                }
+              ],
+              "descr": [
+                {
+                  "value": "Peer p3"
+                }
+              ],
+              "mgmt-ip": [
+                {
+                  "value": "fe80::200:5eff:fe00:5303"
+                }
+              ],
+              "mgmt-iface": [
+                {
+                  "value": "14"
+                }
+              ],
+              "capability": [
+                {
+                  "type": "Bridge",
+                  "enabled": false
+                },
+                {
+                  "type": "Router",
+                  "enabled": true
+                },
+                {
+                  "type": "Wlan",
+                  "enabled": false
+                },
+                {
+                  "type": "Station",
+                  "enabled": false
+                }
+              ]
+            }
+          ],
+          "port": [
+            {
+              "id": [
+                {
+                  "type": "mac",
+                  "value": "00:00:5e:00:53:03"
+                }
+              ],
+              "descr": [
+                {
+                  "value": "qp3"
+                }
+              ],
+              "ttl": [
+                {
+                  "value": "120"
+                }
+              ],
+              "auto-negotiation": [
+                {
+                  "supported": false,
+                  "enabled": false,
+                  "current": [
+                    {
+                      "value": "10GbaseT - Four-pair Category 6A or better, full duplex mode only"
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+

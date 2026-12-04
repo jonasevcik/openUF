@@ -2022,18 +2022,39 @@ function M.build_json(st, cfg, ufhw)
 
 	-- lldp_table (field names confirmed against the real controller's OXMua
 	-- DTO -- see PROTOCOL-VALIDATION.md's outbound payload field
-	-- reference)
+	-- reference). local_port_idx is the port_table port_idx of the socket
+	-- the neighbour was heard on: the controller takes the neighbour on the
+	-- is_uplink port_idx as this AP's uplink and any other as a downlink
+	-- (devmgr's LLDP processor), as the firmware's mapping through eth%d and
+	-- the switch ARL feeds it. A socket that cannot be named leaves it out,
+	-- and the controller passes over that entry.
 	local lldp_table = {}
-	for _, nbr in ipairs(lldp_nbrs) do
-		lldp_table[#lldp_table + 1] = {
-			chassis_descr   = nbr.system_desc,
-			chassis_id      = nbr.chassis_id,
-			local_port_name = nbr.port,
-			local_port_idx  = nbr.local_port_idx,
-			is_wired        = true,  -- LLDP is inherently a wired-link protocol
-			port_id         = nbr.port_id,
-			port_descr      = nbr.port_descr,
-		}
+	if #lldp_nbrs > 0 then
+		local idx_by_name, name_seen, idx_by_phys = {}, {}, {}
+		for _, p in ipairs(ports) do
+			if p.ifname then
+				-- Two ports on one netdev (a CPU port) name neither socket.
+				idx_by_name[p.ifname] = not name_seen[p.ifname] and p.idx or nil
+				name_seen[p.ifname] = true
+			end
+			local phys = M._switchvlan and M._switchvlan.resolve_swport(cfg, p.swport)
+			if phys then idx_by_phys[phys] = p.idx end
+		end
+		for _, nbr in ipairs(lldp_nbrs) do
+			-- DSA: lldpd names the socket. swconfig: it names the CPU
+			-- netdev, and the switch's ARL says which socket the MAC is on.
+			local idx = idx_by_name[nbr.port]
+			if not idx and nbr.mac then idx = idx_by_phys[sw.arl[nbr.mac]] end
+			lldp_table[#lldp_table + 1] = {
+				chassis_descr   = nbr.system_desc,
+				chassis_id      = nbr.chassis_id,
+				local_port_name = nbr.port,
+				local_port_idx  = idx,
+				is_wired        = true,  -- LLDP is inherently a wired-link protocol
+				port_id         = nbr.port_id,
+				port_descr      = nbr.port_descr,
+			}
+		end
 	end
 
 	-- Read once for the two capability masks below (fw_caps 0x800000 and
@@ -7246,6 +7267,12 @@ function M.run(cfg, ufhw)
 			M._sysinfo._run_cmd("/etc/init.d/network reload 2>/dev/null")
 			M._populate_net_info(st, cfg)  -- the address may have moved with it
 		end
+	end
+	-- lldpd on the board's ports, not on br-lan, where it hears nobody.
+	local ok_lldp, err_lldp = pcall(M._lldp.ensure_interfaces, cfg)
+	if not ok_lldp then
+		io.stderr:write("inform: could not point lldpd at the ports: "
+			.. tostring(err_lldp) .. "\n")
 	end
 	M._sync_bootstrap_account(st.adopted, cfg and cfg.config and cfg.config.bootstrap_adopt_user)
 	M._reconcile_plugins(st, cfg)

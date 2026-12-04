@@ -237,9 +237,8 @@ cannot determine it refuses every port. (A side effect worth recording: per-port
 unreachable on both real boards before this, because the only reported port was the uplink —
 the one port that must never be reassigned.)
 
-Two things looked broken and are not openUF's doing: `lldp_table` is empty because `lldpd` on
-the APs receives nothing (the UCG Ultra does not transmit LLDP to them, though it happily
-parses theirs), and `ethernet_table` is not sent at all.
+`ethernet_table` is not sent at all, and that is not openUF's doing. The empty `lldp_table` is:
+see the next section.
 
 **Per-port counters are a driver setting, not a capability.** The ar8xxx driver only maintains
 the MIB while `ar8xxx_mib_poll_interval` is non-zero, and boards differ: the AR9344 shipped at
@@ -248,6 +247,27 @@ for every port, so one AP's Ports view was populated and the other's read 0 B ev
 `swconfig dev switch0 set ar8xxx_mib_poll_interval 500` produced counters on the next read, so
 openUF does that once at startup when the attribute exists and reads 0
 (`switchvlan.enable_mib_polling`, opt out with `dev.conf.vlan.mib_poll_ms = false`).
+
+### `lldp_table` was empty on every real lldpd, and its port index named the wrong socket
+
+Three faults, any one of which hid the others:
+
+- **The parser read a shape no lldpd prints.** `lldpctl -f json` keys each interface and chassis
+  by name (`{"wan": {"chassis": {"sw1": {...}}}}`); `lldp.lua` looked for `name`/`neighbor`
+  keys and found 0 of 3 neighbours that lldpd 1.0.22 listed in an OpenWrt 25.12 container.
+  openUF now reads `-f json0`, the fixed all-arrays form (`tests/fixtures/lldpctl_json0.json`).
+- **lldpd on a bridge hears nothing.** Link-local frames stop at the bridge's ports, so lldpd
+  bound to `br-t` sent but listed no neighbour while peers transmitted on both ports; bound to
+  the ports it listed all three. Both home APs had `interface 'br-lan'`. openUF now points
+  `lldpd.config.interface` at the board's sockets (or a switch's CPU netdev) at start, as the
+  firmware runs lldpd on its board ports (U7LR 6.8.2 `ubntbox`: `lldpd -d -M4 -I <lldpd.interface.N>`).
+  Checked under procd in the 25.12 image: `lldpd reload` re-binds without a restart.
+- **`local_port_idx` was the kernel ifindex.** The controller places a neighbour by that index
+  against `port_table` ([WIRE-REFERENCE](docs/WIRE-REFERENCE.md#lldp_table-entry)); on the
+  AX3000T `wan` is ifindex 3, which is `port_idx` 3 (`lan3`), so its gateway would have been
+  filed as a downlink on lan3, and a downstream neighbour could have been taken as the uplink.
+  The firmware maps each neighbour through `eth%d` names or the switch ARL, and so does openUF
+  now. No uplink-only filter and no private TLV: the firmware has neither.
 
 #### The Ports view's other columns
 

@@ -1852,15 +1852,27 @@ those are sane settings for the board either way, and the originals stay stamped
 
 ## 7. LLDP topology
 
-`lldpd` must be running for topology announcements to work.  openUF queries `lldpctl -f json` and includes the neighbor table in each inform payload so the controller can render the upstream switch on its topology map.
+`lldpd` must be running for topology announcements to work. openUF queries `lldpctl -f json0`
+and reports each neighbour in every inform, under the `port_idx` of the socket it was heard on,
+so the controller can tell the upstream switch from the devices cabled below the AP.
+
+**openUF sets which ports lldpd listens on** (`lldpd.config.interface`), once at daemon start:
+each socket that is its own netdev (DSA: `wan lan2 lan3 lan4` on the AX3000T), or `lan_cpueth`
+on a swconfig board, whose sockets all reach the CPU through it (the switch's ARL then says which
+socket a neighbour is on). Never `br-lan`: a bridge keeps LLDP frames at its ports, so lldpd on
+`br-lan` advertises but hears nobody. It writes and reloads lldpd only when the list differs, and
+logs `lldp: lldpd listens on …`. A list you set by hand is replaced at the next start.
 
 Check LLDP status:
 ```sh
-lldpctl          # show neighbors
-lldpctl -f json  # JSON output (what openUF reads)
+uci get lldpd.config.interface   # the ports openUF set
+lldpctl                          # show neighbours
+lldpctl -f json0                 # what openUF reads
 ```
 
-If `lldpd` is absent or returns no neighbors, `lldp.lua` returns an empty table — non-fatal.
+If `lldpd` is absent or returns no neighbors, `lldp.lua` returns an empty table — non-fatal. A
+neighbour whose socket cannot be named (on a switch, a MAC the ARL has not learned) is reported
+without a `port_idx`, and the controller places it nowhere.
 
 The neighbour table is included in every inform, but `lldpctl` is only re-run
 once a minute rather than on every 10-second heartbeat: `lldpd` advertises on a

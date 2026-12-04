@@ -16,64 +16,77 @@ local function with_cmd(output_or_fn, fn)
 		and output_or_fn
 		or function() return output_or_fn end
 	-- neighbors() is TTL-cached (lldpd advertises on a 30s interval; forking
-	-- lldpctl every 10s bought nothing) and _local_port_idx is memoized for
-	-- the process. Both must be dropped on the way in AND out, or one test's
-	-- fixture answers the next one's question.
+	-- lldpctl every 10s bought nothing). Dropped on the way in AND out, or one
+	-- test's fixture answers the next one's question.
 	lldp._neighbours_cache = nil
-	lldp._port_idx_cache   = {}
 	local ok, err = pcall(fn)
 	lldp._run_cmd = orig
 	lldp._neighbours_cache = nil
-	lldp._port_idx_cache   = {}
 	if not ok then error(err, 2) end
 end
 
 return {
 	{
-		name = "lldp: neighbors() parses fixture JSON and returns one neighbor",
+		name = "lldp: neighbors() reads lldpd's json0 answer, one entry per neighbour",
 		fn = function()
-			with_cmd(fixture("lldpctl_output.json"), function()
+			-- A real lldpd 1.0.22 answer: two neighbours behind one port, a
+			-- third on another. The parser this replaced read a shape no
+			-- lldpd prints and reported nobody.
+			local asked
+			with_cmd(function(cmd) asked = cmd return fixture("lldpctl_json0.json") end, function()
 				local nbrs = lldp.neighbors()
-				assert_eq(#nbrs, 1, "one neighbor")
-				assert_eq(nbrs[1].chassis_id,  "aa:bb:cc:dd:ee:01",             "chassis_id")
-				assert_eq(nbrs[1].system_name, "switch01",                       "system_name")
-				assert_eq(nbrs[1].port_id,     "GigabitEthernet0/1",             "port_id")
-				assert_eq(nbrs[1].port,        "eth0",                           "local port")
-				assert_contains(nbrs[1].system_desc, "UniFi Switch",             "system_desc")
-				assert_eq(nbrs[1].port_descr,  "Uplink port",                    "port_descr")
+				assert_eq(asked, "lldpctl -f json0", "the fixed-shape format")
+				assert_eq(#nbrs, 3, "three neighbours")
+				assert_eq(nbrs[1].port, "up0", "local port")
+				assert_eq(nbrs[2].port, "up0", "second neighbour on the same port")
+				assert_eq(nbrs[3].port, "up1", "third on the other port")
+				assert_eq(nbrs[1].chassis_id,  "00:00:5e:00:53:01", "chassis_id")
+				assert_eq(nbrs[1].port_id,     "00:00:5e:00:53:01", "port_id")
+				assert_eq(nbrs[1].mac,         "00:00:5e:00:53:01", "mac")
+				assert_eq(nbrs[1].system_name, "b9b9494f7a63",      "system_name")
+				assert_eq(nbrs[1].system_desc, "Peer p2",           "system_desc")
+				assert_eq(nbrs[1].port_descr,  "qp2",               "port_descr")
+				assert_eq(nbrs[2].system_desc, "Peer p1",           "second neighbour's own chassis")
 			end)
 		end
 	},
 	{
-		name = "lldp: neighbors() reads local_port_idx from /sys/class/net/<port>/ifindex",
+		name = "lldp: a neighbour's MAC is its port id's, else its chassis id's, else none",
 		fn = function()
-			local orig_read = lldp._read_file
-			lldp._read_file = function(path)
-				if path == "/sys/class/net/eth0/ifindex" then return "3\n" end
-				return nil
+			local function one(port_id, chassis_id)
+				return ('{"lldp":[{"interface":[{"name":"wan","chassis":[{"id":[%s]}],'
+					.. '"port":[{"id":[%s]}]}]}]}'):format(chassis_id, port_id)
 			end
-			with_cmd(fixture("lldpctl_output.json"), function()
-				local nbrs = lldp.neighbors()
-				assert_eq(nbrs[1].local_port_idx, 3, "local_port_idx from sysfs")
-			end)
-			lldp._read_file = orig_read
+			local cases = {
+				{one('{"type":"mac","value":"00:00:5E:00:53:0A"}', '{"type":"mac","value":"00:00:5e:00:53:0b"}'),
+				 "00:00:5e:00:53:0a", "port id MAC, lower-cased"},
+				{one('{"type":"ifname","value":"Port 4"}', '{"type":"mac","value":"00:00:5e:00:53:0b"}'),
+				 "00:00:5e:00:53:0b", "chassis MAC when the port id is a name"},
+				{one('{"type":"ifname","value":"Port 4"}', '{"type":"local","value":"sw1"}'),
+				 nil, "neither is a MAC"},
+				{one('{"type":"mac","value":"not-a-mac"}', '{"type":"mac","value":"00:00:5e:00:53:0b"}'),
+				 "00:00:5e:00:53:0b", "a malformed MAC is not trusted"},
+			}
+			for _, c in ipairs(cases) do
+				with_cmd(c[1], function()
+					local nbrs = lldp.neighbors()
+					assert_eq(#nbrs, 1, c[3])
+					assert_eq(nbrs[1].mac, c[2], c[3])
+				end)
+			end
 		end
 	},
 	{
-		name = "lldp: neighbors() local_port_idx is nil when sysfs is unavailable",
+		name = "lldp: an interface entry without a name is skipped, malformed leaves read empty",
 		fn = function()
-			-- Explicitly mock sysfs as absent rather than relying on the
-			-- ambient environment actually lacking it: real Linux CI
-			-- runners/containers always have a genuine eth0 with a real
-			-- /sys/class/net/eth0/ifindex, so this only ever passed by
-			-- accident on a /sys-less macOS dev machine.
-			local orig_read = lldp._read_file
-			lldp._read_file = function() return nil end
-			with_cmd(fixture("lldpctl_output.json"), function()
+			with_cmd('{"lldp":[{"interface":[{"via":"LLDP"},{"name":"lan2","chassis":"x","port":[1]}]}]}', function()
 				local nbrs = lldp.neighbors()
-				assert_true(nbrs[1].local_port_idx == nil, "nil without /sys access")
+				assert_eq(#nbrs, 1, "the nameless entry is dropped")
+				assert_eq(nbrs[1].port, "lan2", "the named one kept")
+				assert_eq(nbrs[1].chassis_id, "", "no chassis id")
+				assert_eq(nbrs[1].port_descr, "", "no port description")
+				assert_nil(nbrs[1].mac, "no MAC")
 			end)
-			lldp._read_file = orig_read
 		end
 	},
 	{
@@ -101,21 +114,26 @@ return {
 		end
 	},
 	{
+		name = "lldp: the `-f json` shape is not mistaken for neighbours",
+		fn = function()
+			-- What lldpd prints for -f json: interfaces keyed by name. Not
+			-- json0, and read as such it would invent nameless neighbours.
+			with_cmd('{"lldp":{"interface":[{"up0":{"chassis":{}}}]}}', function()
+				assert_eq(#lldp.neighbors(), 0, "nothing parsed")
+			end)
+		end
+	},
+	{
 		name = "lldp: neighbor capabilities list is parsed",
 		fn = function()
-			with_cmd(fixture("lldpctl_output.json"), function()
+			with_cmd(fixture("lldpctl_json0.json"), function()
 				local nbrs = lldp.neighbors()
-				assert_true(#nbrs[1].capabilities >= 1, "at least one capability")
-				-- The fixture has Bridge enabled and Router disabled -- the
-				-- `if cap.enabled` filter must include one and EXCLUDE the
-				-- other, or a regression emitting disabled caps passes.
-				local has_bridge, has_router = false, false
-				for _, cap in ipairs(nbrs[1].capabilities) do
-					if cap == "Bridge" then has_bridge = true end
-					if cap == "Router" then has_router = true end
-				end
-				assert_true(has_bridge, "enabled Bridge capability present")
-				assert_false(has_router, "disabled Router capability excluded")
+				-- The fixture has Router enabled and Bridge/Wlan/Station
+				-- disabled -- the enabled filter must include the one and
+				-- EXCLUDE the others, or a regression emitting disabled caps
+				-- passes.
+				assert_eq(#nbrs[1].capabilities, 1, "only the enabled capability")
+				assert_eq(nbrs[1].capabilities[1], "Router", "Router")
 			end)
 		end
 	},
@@ -132,15 +150,15 @@ return {
 			lldp._neighbours_cache = nil
 			lldp._run_cmd = function()
 				forks = forks + 1
-				return fixture("lldpctl_output.json")
+				return fixture("lldpctl_json0.json")
 			end
 
-			assert_eq(#lldp.neighbors(), 1, "the neighbour is found")
+			assert_eq(#lldp.neighbors(), 3, "the neighbours are found")
 			lldp.neighbors(); lldp.neighbors()
 			assert_eq(forks, 1, "one lldpctl fork serves a minute of heartbeats")
 
 			clock = clock + lldp.NEIGHBOURS_TTL + 1
-			assert_eq(#lldp.neighbors(), 1, "and it is re-read once the TTL is up")
+			assert_eq(#lldp.neighbors(), 3, "and they are re-read once the TTL is up")
 			assert_eq(forks, 2, "with a second fork")
 
 			lldp._run_cmd, lldp._time = orig_cmd, orig_time
@@ -161,21 +179,21 @@ return {
 			lldp._neighbours_cache = nil
 			local up = false
 			lldp._run_cmd = function()
-				return up and fixture("lldpctl_output.json") or ""
+				return up and fixture("lldpctl_json0.json") or ""
 			end
 
 			assert_eq(#lldp.neighbors(), 0, "nothing yet")
 			up = true
-			assert_eq(#lldp.neighbors(), 1, "and the neighbour lands immediately, not in a minute")
+			assert_eq(#lldp.neighbors(), 3, "and the neighbours land immediately, not in a minute")
 
 			for _, junk in ipairs({'{"lldp":{"interf', '{"other":1}', "[1]"}) do
 				lldp._neighbours_cache = nil
 				up = false
 				local reply = junk
-				lldp._run_cmd = function() return up and fixture("lldpctl_output.json") or reply end
+				lldp._run_cmd = function() return up and fixture("lldpctl_json0.json") or reply end
 				assert_eq(#lldp.neighbors(), 0, "garbage reads as nothing: " .. junk)
 				up = true
-				assert_eq(#lldp.neighbors(), 1, "and is not pinned: " .. junk)
+				assert_eq(#lldp.neighbors(), 3, "and is not pinned: " .. junk)
 			end
 
 			lldp._run_cmd, lldp._time = orig_cmd, orig_time
@@ -185,7 +203,7 @@ return {
 	{
 		name = "lldp: lldpd's own 'no neighbours' answer is cached like any other",
 		fn = function()
-			-- lldpctl prints {"lldp":{}} (pretty-printed) when lldpd runs
+			-- lldpctl prints {"lldp":[{}]} (pretty-printed) when lldpd runs
 			-- but has heard no one: the steady state on a port facing a switch
 			-- without LLDP. Not caching it forked lldpctl every heartbeat.
 			local orig_cmd, orig_time = lldp._run_cmd, lldp._time
@@ -194,7 +212,7 @@ return {
 			lldp._neighbours_cache = nil
 			lldp._run_cmd = function()
 				forks = forks + 1
-				return '{\n  "lldp": {\n    \n  }\n}\n'
+				return '{\n  "lldp": [\n    {\n      \n    }\n  ]\n}\n'
 			end
 
 			assert_eq(#lldp.neighbors(), 0, "no neighbours")
@@ -210,28 +228,80 @@ return {
 		end
 	},
 	{
-		name = "lldp: a port's ifindex is read once, not once per neighbour on it",
+		name = "lldp: lldpd listens on the board's sockets, or on the CPU netdev of a switch",
 		fn = function()
-			-- _local_port_idx is called from the per-NEIGHBOUR record builder,
-			-- so a port with two neighbours opened the same sysfs file twice.
-			-- An ifindex is fixed for the life of the netdev.
-			local orig_rf = lldp._read_file
-			local reads = 0
-			lldp._port_idx_cache = {}
-			lldp._read_file = function(path)
-				reads = reads + 1
-				return path:find("eth0") and "7\n" or nil
+			local function w(cfg) return table.concat(lldp.wanted_interfaces(cfg), " ") end
+			assert_eq(w({net = {lan_cpueth = "wan", ports = {
+				{idx = 1, ifname = "wan"}, {idx = 2, ifname = "lan2"},
+				{idx = 3, ifname = "lan3"}, {idx = 4, ifname = "wan"}}}}),
+				"wan lan2 lan3", "DSA: each socket once")
+			assert_eq(w({net = {lan_cpueth = "eth1", ports = {
+				{idx = 1, swport = "lan1"}, {idx = 2, swport = "lan2"}}}}),
+				"eth1", "swconfig: the CPU netdev the switch hands every socket to")
+			assert_eq(w({net = {lan_cpueth = "eth1"}}), "eth1", "no port map: the management netdev")
+			assert_eq(w({net = {lan_cpueth = "eth1", ports = {
+				{idx = 1, ifname = "-x"}, {idx = 2, ifname = "eth0"}}}}),
+				"eth0", "a name that is not a netdev name is dropped")
+			assert_eq(w(nil), "", "no config: nothing")
+		end
+	},
+	{
+		name = "lldp: ensure_interfaces writes and reloads only when the list differs",
+		fn = function()
+			local function run(have, opts)
+				opts = opts or {}
+				local writes, commits, execs = {}, 0, {}
+				lldp._uci = {cursor = function() return {
+					get = function(_, conf, sec, opt)
+						if opts.no_section then return nil end
+						if opt == nil then return "lldpd" end
+						return have
+					end,
+					set = function(_, conf, sec, opt, v) writes[#writes + 1] = {conf, sec, opt, v} end,
+					commit = function()
+						commits = commits + 1
+						if opts.refuse then return false, "I/O error" end
+						return true
+					end,
+				} end}
+				lldp._exec = function(cmd) execs[#execs + 1] = cmd return 0 end
+				local orig_err = io.stderr
+				io.stderr = {write = function() end}
+				local changed = lldp.ensure_interfaces({net = {lan_cpueth = "wan",
+					ports = {{idx = 1, ifname = "wan"}, {idx = 2, ifname = "lan2"}}}})
+				io.stderr = orig_err
+				lldp._uci, lldp._exec = nil, os.execute
+				return changed, writes, commits, execs
 			end
-			assert_eq(lldp._local_port_idx("eth0"), 7, "the ifindex")
-			lldp._local_port_idx("eth0")
-			assert_eq(reads, 1, "read once for the port, not once per neighbour")
-			-- A port that does not exist is "asked and absent", not "unasked".
-			assert_nil(lldp._local_port_idx("lan9"), "no such netdev")
-			lldp._local_port_idx("lan9")
-			assert_eq(reads, 2, "and it is not re-opened per neighbour either")
 
-			lldp._read_file = orig_rf
-			lldp._port_idx_cache = {}
+			local changed, writes, commits, execs = run("br-lan")
+			assert_true(changed, "br-lan replaced")
+			assert_eq(#writes, 1, "one write")
+			assert_eq(writes[1][3], "interface", "the interface option")
+			assert_eq(table.concat(writes[1][4], " "), "wan lan2", "as a list of the sockets")
+			assert_eq(commits, 1, "committed")
+			assert_eq(#execs, 1, "lldpd told")
+			assert_contains(execs[1], "/etc/init.d/lldpd reload", "by its reload")
+
+			for _, have in ipairs({"lan2 wan", {"wan", "lan2"}}) do
+				changed, writes, commits, execs = run(have)
+				assert_false(changed, "already listening there")
+				assert_eq(#writes + commits + #execs, 0, "nothing written, committed or reloaded")
+			end
+
+			changed = run("wan lan2 lan9")
+			assert_true(changed, "a list with a socket too many is narrowed as well")
+
+			changed, writes, commits, execs = run(nil, {no_section = true})
+			assert_false(changed, "no lldpd config: lldpd is not installed")
+			assert_eq(#writes + commits + #execs, 0, "left alone")
+
+			changed, writes, commits, execs = run(nil)
+			assert_true(changed, "an unset list (every port) is narrowed too")
+
+			changed, writes, commits, execs = run("br-lan", {refuse = true})
+			assert_false(changed, "a refused commit is no change")
+			assert_eq(#execs, 0, "and lldpd is not reloaded onto a setting that was not saved")
 		end
 	},
 }
