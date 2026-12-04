@@ -1499,7 +1499,7 @@ macacl.1.acl.status=enabled
 macacl.1.acl.policy=allow                   # allow | deny  (UI "Filter Type")
 macacl.1.acl.1.mac=02:11:22:33:44:55
 macacl.1.acl.1.status=enabled
-macacl.1.acl.1.type=user
+macacl.1.acl.1.type=user                    # user | lock2ap
 macacl.2.devname=ath2                       # the same WLAN's 5 GHz vap
 ```
 
@@ -1511,6 +1511,15 @@ list. Maps onto OpenWrt's `macfilter` (`allow`\|`deny`) + `maclist`, whose polic
 vocabulary lines up 1:1 with the controller's. A block with `acl.policy` but no enabled entry
 is a filter with an empty list: firmware-confirmed for U7LR 6.8.2 (`ubntbox` sets the policy,
 then adds one MAC per entry, with no empty-list case), an empty allow list refuses everyone.
+
+`type=lock2ap` is **Lock to AP** (`wifi_caps` `0x1000000`): a client locked to another AP of
+the site. The controller sends it to every other AP. If the WLAN has no filter, it sends a
+block with `policy=deny` and only these entries. With a deny filter, the entries join the
+user's. With an allow filter, the controller removes the MAC from the user list and sends no
+lock2ap entry (10.6.106 `service/al/RPnnqSiu`). The firmware keeps lock2ap entries on a separate
+deny list that applies under either policy (U7LR 6.8.2 `ubntbox`: `addmac_lock2ap` /
+`maccmd_lock2ap`). openUF folds them into the one hostapd list: added to a deny list, removed
+from an allow list.
 
 ⚠️ **Two decoys.** `wireless.<n>.mac_acl.status`/`.policy` sit at `enabled`/`deny` with the
 control **off** and do not move when it is toggled — the same shape as
@@ -1833,7 +1842,7 @@ Everything openUF sends. Names were audited against the controller's own Device 
 | `connect_request_ip`, `connect_request_port` | Both **strings**, as the firmware sends them (the UCG's own record carries the port as a string too): the mapped address of the AP's STUN socket. Sent only while STUN runs and once a Binding Response has come back. See [STUN wake-up](#stun-wake-up). |
 | `inform_ip` | The controller's IPv4 address, taken from `inform_url`'s host: an IP literal as it is, a host name resolved at most once every 300 s. Absent when the name does not resolve. Whether a controller needs it to accept a host-name URL is open (PROTOCOL-VALIDATION.md). The key is in the BZ2 4.3.28 `mcad` inform payload. |
 | **`fw_caps`** | `0x80101110`, plus `0x800000` where Hotspot 2.0 is supported — sent as the **negative** 32-bit integer (`-2146430704`, or `-2138042096` with Hotspot 2.0), because the field is a Java `int` on the controller side and a genuine gateway reports its own caps negative for the same reason. See [capability bitmasks](#capability-bitmasks) |
-| **`wifi_caps`** | `0xC`, plus `0x20` (Airtime Fairness) and `0x100000` (Private Pre-Shared Keys) where the device can do them |
+| **`wifi_caps`** | `0x100001C`, plus `0x20` (Airtime Fairness) and `0x100000` (Private Pre-Shared Keys) where the device can do them |
 | **`wifi_caps2`** | `0x60` plus the bits below |
 | `spectrum_scanning` | **Device-level**, not per-radio (the per-radio fields are `spectrum_table`/`spectrum_table_time`). `spectrum_scan_timestamp` is controller-owned: it stamps it itself (ms) from quick-scan results, and nothing reads it from an inform, so openUF does not send it |
 | `if_table[]` | `name`, `mac`, `rx_bytes`, `tx_bytes`, `rx_packets`, `tx_packets`, `rx_errors`, `tx_errors` |
@@ -1859,7 +1868,7 @@ discovery "firmware version verbose" TLV — a different protocol surface. Do no
 ### Capability bitmasks
 
 `wifi_caps2` is a **second, entirely separate** bitmask from `wifi_caps`. openUF sends
-`wifi_caps = 0xC` plus `0x20` where it can switch airtime fairness and `0x100000` where
+`wifi_caps = 0x100001C` plus `0x20` where it can switch airtime fairness and `0x100000` where
 hostapd can put private pre-shared keys on VLANs; `wifi_caps2 = 0x60` plus `0x2000`, `0x10`
 and `0x400000`; `fw_caps = 0x80101110` (plus `0x800000`); **`fw2_caps` `0x80000`**; and no
 `fw3_caps` or `hw_caps` field at all, so those read as 0.
@@ -1879,6 +1888,7 @@ Claimed bits and what their absence costs:
 | `wifi_caps` | `0x10` | `supportSpectrumScan()` | REST `cmd/devmgr spectrum-scan` is refused (`api.err.InvalidTarget`) and `stat/spectrum-scan` leaves the AP out, so Airtime Scan does nothing. |
 | `wifi_caps` | `0x20` | `supportATFConfig()` | No `atf.*` block, so Airtime Fairness cannot be switched. |
 | `wifi_caps` | `0x100000` | `supportWpaPpsk()` | The controller logs `PPSK is not supported by <mac> and WiFi[…] will be skipped` and sends no `aaa`/`wireless` entry for the WLAN. |
+| `wifi_caps` | `0x1000000` | `supportLockAp()`, required of every wireless AP in the site (`service/al/rGUtaVWZlySeOK`) | "Lock to AP" is refused for the whole site (`NOT_ALL_DEVICES_SUPPORT_FEATURE`), so no [`macacl` lock2ap entry](#macacl--mac-address-filter) is sent. |
 | `wifi_caps2` | `0x10` | `supportsAcsDfs()` | The controller emits **neither** `radio.<n>.acsdfs` **nor** `radio.<n>.blklst`: one `if (supportsAcsDfs())` in `ubntconf/PFljhxhmKJyhpeIhf` guards the block that writes both, so the site's auto-channel DFS switch and its channel blacklist are silently dropped. |
 | `wifi_caps2` | `0x20` | `supportsAssistedRoaming()` | No WLAN Roaming Assistant keys (`wireless.<n>.btm_disassoc.*`). |
 | `wifi_caps2` | `0x40` | `supportAdvertisingDeviceNameInBeacon()` | `wireless.<n>.advertise_ap_name` is never emitted, and the toggle does not even re-push config. |
@@ -2089,8 +2099,7 @@ roam on a WPA3-only WLAN.
 - `fw2_caps` `0x20` `port_table.mac_table_ipv6`, `0x80` device command retry.
 - **No callers in the controller**, so the bit does nothing: `supportMinRateCtrl` (`wifi_caps`
   `0x200`), `supportMultiAclList` (`0x400`), `supportRadiusMacAuth` (`0x1000`),
-  `supportHideChWidth` (`0x10000`), `supportZeroHandoff` (`0x2`), `supportLockAp`
-  (`0x1000000`).
+  `supportHideChWidth` (`0x10000`), `supportZeroHandoff` (`0x2`).
 
 **Left unclaimed deliberately, with a reason that is not "no equivalent":**
 

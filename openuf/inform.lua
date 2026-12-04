@@ -2174,10 +2174,12 @@ function M.build_json(st, cfg, ufhw)
 		-- 0x100000 is supportWpaPpsk(): without it a WLAN with Private
 		-- Pre-Shared Keys is skipped entirely ("PPSK is not supported ...
 		-- will be skipped"); claimed only where hostapd can put each key on
-		-- its own VLAN (sysinfo.ppsk_supported). The other bits gate features
-		-- openUF does not implement (PROTOCOL-VALIDATION.md, Capability
-		-- bitmasks).
-		wifi_caps        = 0x1C + ((M._airtime and M._airtime.supported()) and 0x20 or 0)
+		-- its own VLAN (sysinfo.ppsk_supported). Bit 0x1000000 is
+		-- supportLockAp(): "Lock to AP" is refused site-wide while any AP lacks
+		-- it, and the locked client arrives as macacl lock2ap entries (see
+		-- mac_filter_by_dev). The other bits gate features openUF does not
+		-- implement (PROTOCOL-VALIDATION.md, Capability bitmasks).
+		wifi_caps        = 0x100001C + ((M._airtime and M._airtime.supported()) and 0x20 or 0)
 			+ ((M._sysinfo.ppsk_supported and M._sysinfo.ppsk_supported()) and 0x100000 or 0),
 		-- Bit 0x40 (64): Device.supportAdvertisingDeviceNameInBeacon() in the
 		-- decompiled controller is exactly hasWifiCapability2(64) -- i.e. bit
@@ -3133,12 +3135,20 @@ function M._parse_wifi_system_cfg(sys_raw)
 	--   macacl.<m>.acl.<k>.type=user
 	-- Like bcfilt, <k> is 1-based and carries no meaning beyond grouping, so
 	-- the list is sorted for a stable, comparable result. Entries are taken
-	-- only when both the block and the entry are enabled; type is "user" for
-	-- hand-entered MACs (the only kind this UI produces).
+	-- only when both the block and the entry are enabled.
+	--
+	-- type is "user" for the WLAN's own MAC Address Filter and "lock2ap" for a
+	-- client locked to another AP ("Lock to AP", wifi_caps 0x1000000). The
+	-- controller sends such a client to every other AP of the site, with policy
+	-- deny when the WLAN has no filter of its own. The firmware keeps lock2ap
+	-- entries on a separate deny list that applies whatever the WLAN's policy
+	-- (U7LR 6.8.2 ubntbox: `addmac_lock2ap` / `maccmd_lock2ap` beside `addmac` /
+	-- `maccmd`). hostapd has one list per BSS, so the same result is folded into
+	-- it: a deny list gains the locked MACs and an allow list loses them.
 	local mac_filter_by_dev = {}
 	for _, e in pairs(macacl) do
 		if e.devname and e.status == "enabled" and e["acl.status"] == "enabled" then
-			local macs = {}
+			local macs, locked = {}, {}
 			for k, val in pairs(e) do
 				local ki = k:match("^acl%.(%d+)%.mac$")
 				if ki and e["acl." .. ki .. ".status"] == "enabled" then
@@ -3146,17 +3156,36 @@ function M._parse_wifi_system_cfg(sys_raw)
 					-- malformed entry fails the whole BSS. The controller's UI
 					-- cannot produce one, so dropping it -- loudly -- is the
 					-- safe reading.
-					if is_mac(val) then
-						macs[#macs + 1] = val
-					else
+					if not is_mac(val) then
 						io.stderr:write(("inform: macacl: ignoring malformed MAC %q\n")
 							:format(tostring(val)))
+					elseif e["acl." .. ki .. ".type"] == "lock2ap" then
+						locked[val:lower()] = val
+					else
+						macs[#macs + 1] = val
 					end
+				end
+			end
+			local policy = e["acl.policy"]
+			if next(locked) then
+				local kept = {}
+				for _, m in ipairs(macs) do
+					local lm = m:lower()
+					if policy ~= "allow" then
+						locked[lm] = nil
+						kept[#kept + 1] = m
+					elseif not locked[lm] then
+						kept[#kept + 1] = m
+					end
+				end
+				macs = kept
+				if policy ~= "allow" then
+					for _, m in pairs(locked) do macs[#macs + 1] = m end
 				end
 			end
 			table.sort(macs)
 			mac_filter_by_dev[e.devname] = {
-				policy = e["acl.policy"],
+				policy = policy,
 				macs   = macs,
 			}
 		end

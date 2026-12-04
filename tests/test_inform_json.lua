@@ -2553,7 +2553,7 @@ return {
 		end
 	},
 	{
-		name = "inform json: wifi_caps claims band steering (0x4), per-VAP pairs (0x8), spectrum scan (0x10), ATF (0x20), PPSK (0x100000)",
+		name = "inform json: wifi_caps claims band steering (0x4), per-VAP pairs (0x8), spectrum scan (0x10), ATF (0x20), PPSK (0x100000), Lock to AP (0x1000000)",
 		fn = function()
 			-- Device.supportBandsteering() is hasWifiCapability(4): without it
 			-- the device-level bandsteering.* block is never emitted.
@@ -2575,13 +2575,15 @@ return {
 			inform._sysinfo._ppsk_supported_cache = o_ppsk
 			-- supportSpectrumScan() is hasWifiCapability(16): without it the
 			-- controller refuses spectrum-scan and stat/spectrum-scan skips the AP.
-			assert_eq(d.wifi_caps, 0x1C, "wifi_caps is exactly 0x4|0x8|0x10")
+			-- supportLockAp() is hasWifiCapability(0x1000000): without it on every
+			-- AP of the site the controller refuses "Lock to AP".
+			assert_eq(d.wifi_caps, 0x100001C, "wifi_caps is exactly 0x1000000|0x4|0x8|0x10")
 			-- supportATFConfig() is hasWifiCapability(32): the atf.* block.
-			assert_eq(d2.wifi_caps, 0x3C, "plus 0x20 where airtime_flags can be switched")
+			assert_eq(d2.wifi_caps, 0x100003C, "plus 0x20 where airtime_flags can be switched")
 			-- supportWpaPpsk() is hasWifiCapability(0x100000): without it a
 			-- WLAN with Private Pre-Shared Keys is skipped entirely.
-			assert_eq(d3.wifi_caps, 0x10003C, "plus 0x100000 where hostapd can do per-key VLANs")
-			assert_eq(d4.wifi_caps, 0x10001C, "PPSK does not depend on airtime")
+			assert_eq(d3.wifi_caps, 0x110003C, "plus 0x100000 where hostapd can do per-key VLANs")
+			assert_eq(d4.wifi_caps, 0x110001C, "PPSK does not depend on airtime")
 		end
 	},
 	{

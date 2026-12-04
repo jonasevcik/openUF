@@ -965,6 +965,7 @@ operator view in [USAGE.md](USAGE.md).
 | 48 | DFS radar reporting | `EVT_AP_RadarDetected` notif | ✅ Handler acceptance proven in the lab with two negative controls. ⚠️ No live radar hit, and 10.6.106 stores no `event` documents this container can show |
 | 49 | Auto-channel limits (site DFS switch + channel blacklist) | `wifi_caps2` `0x10` → `radio.<n>.acsdfs` / `.blklst` | ✅ One unclaimed bit was hiding two real settings. `acs_exclude_dfs` live in UCI and hostapd on both APs; the blacklist inverts into `chanlist` against each board's real channel list. ⚠️ No radio here runs on Auto, so no ACS has chosen under the restriction |
 | 50 | Pushed cron jobs (`11k-scan`, `dfs-reset`) | `cron.1.job.<n>.cmd` | ✅ Both gates confirmed live, and `dfs-reset` is pushed **only because openUF reports `has_dfs` honestly**. openUF does the nightly scan and the channel restore in-daemon rather than installing crontab lines. ⚠️ The CSA itself has never run in anger |
+| 51 | Lock to AP | `wifi_caps` `0x1000000` → `macacl.<m>.acl.<k>.type=lock2ap` | ✅ Lab, 10.6.106, two openUF APs, a station locked to the second: the first got `policy=deny` + one `lock2ap` entry with no WLAN filter; with a deny filter that already named it, one `user` entry; with an allow filter, the MAC left the list. openUF's UCI matched each. The controller's locked-client query takes only `is_wired=false` clients and is cached per site for 24 h (a controller restart clears it). ⚠️ Not on hardware: no home client is locked |
 
 ---
 
