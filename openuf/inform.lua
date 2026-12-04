@@ -4109,6 +4109,17 @@ function M._parse_switch_system_cfg(sys_raw)
 	return out
 end
 
+-- resolv.host.1.name as the firmware keeps it (U6-LR 6.7.54
+-- unifi_util_funcs.sh sanitize_cfg, run on every config before ubntbox reads
+-- it): `echo ${HOST}` collapses whitespace runs and trims the ends, sed then
+-- drops every byte outside [a-zA-Z0-9_. -], and nothing left becomes "UBNT".
+function M._clean_host_name(v)
+	local words = {}
+	for w in v:gmatch("[^ \t\n]+") do words[#words + 1] = w end   -- the shell's IFS
+	local name = table.concat(words, " "):gsub("[^a-zA-Z0-9_%. %-]", "")
+	return name ~= "" and name or "UBNT"
+end
+
 -- The IP Settings / DNS / hostname half of a system_cfg: the keys
 -- handle_response acts on outside the wifi, switch and sysconf passes.
 --
@@ -4148,13 +4159,9 @@ function M._parse_net_system_cfg(sys_raw)
 				-- captured yet.
 				dhcp = _wire_bool(v) == true
 			elseif k == "resolv.host.1.name" then
-				-- The controller's own idea of this device's name (its local
-				-- network hostname) -- already present in every capture (e.g.
-				-- "U6IW" when never renamed). Reused as the WPS Device Name
-				-- value when advertise_ap_name is on, since it's the only
-				-- controller-assigned "AP name" string available on this wire
-				-- protocol.
-				if v ~= "" then device_name = v end
+				-- The controller's name for this device ("U6IW" when never
+				-- renamed), beaconed when advertise_ap_name is on.
+				device_name = M._clean_host_name(v)
 			end
 		end
 	end

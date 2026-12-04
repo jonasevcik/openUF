@@ -624,6 +624,24 @@ function M.wlan_clear(radio)
 	cursor:commit("wireless")
 end
 
+-- "Show Access Point Name in Beacon": the hostapd vendor_elements hex of the
+-- firmware's own element, or nil without a name. U6-LR 6.7.54 (`ubntbox`, the
+-- ax_wifi.ko driver): ubntbox hex-encodes resolv.host.1.name into
+-- `iwpriv <bss> set ubnt_ad_ap_name=` for each WLAN with advertise_ap_name on
+-- (empty when it is off), and the driver beacons
+--   dd <n+4> | 00 15 6d (Ubiquiti) | 01 | the name's n bytes,
+-- n cut at 124. No name, no element: the firmware has no stand-in. Not the
+-- WPS Device Name, which OpenWrt emits only with WPS itself turned on.
+M.AP_NAME_MAX = 124
+
+function M.ap_name_ie_hex(name)
+	if type(name) ~= "string" or name == "" then return nil end
+	name = name:sub(1, M.AP_NAME_MAX)
+	local hex = {}
+	for i = 1, #name do hex[i] = ("%02x"):format(name:byte(i)) end
+	return ("dd%02x00156d01"):format(#name + 4) .. table.concat(hex)
+end
+
 -- Every VLAN id one vap_table entry needs an L2 for: the WLAN's own, plus the
 -- VLAN of each private pre-shared key. Sorted, no duplicates.
 function M.vap_vlan_ids(vap)
@@ -1761,9 +1779,9 @@ end
 --       network-wide to function at all -- see openuf/usteer.lua. nil/false
 --       leaves each vap's own setting in effect. opts.roam_assist_active
 --       (boolean) forces the same, for Roaming Assistant. opts.device_name is the
---       controller-assigned device name, used as the WPS Device Name value
---       when a vap has advertise_ap_name enabled ("Show Access Point Name in
---       Beacon"); defaults to "openUF" if nil. opts.peer_ie is the
+--       controller-assigned device name (resolv.host.1.name), beaconed by
+--       every vap with advertise_ap_name on ("Show Access Point Name in
+--       Beacon", see M.ap_name_ie_hex); nil beacons no name. opts.peer_ie is the
 --       vendor_elements hex every VAP beacons so sibling openUF APs can tell
 --       it is not a rogue (sysinfo.peer_ie_hex); nil removes it.
 -- Drive the Multicast and Broadcast Blocker from one normalized list of
@@ -2373,7 +2391,15 @@ function M.apply_config(resp, cfg, opts)
 			-- without it the controller lists it as a rogue impersonating the
 			-- network). Removed when the identity MAC is unknown rather than
 			-- left announcing a stale one.
-			extra.vendor_elements = (opts and opts.peer_ie) or M.DELETE
+			--
+			-- "Show Access Point Name in Beacon" rides the same option: hostapd
+			-- takes one vendor_elements blob per BSS, for beacons and probe
+			-- responses alike.
+			local ies = {(opts and opts.peer_ie) or nil}
+			if vap.advertise_ap_name then
+				ies[#ies + 1] = M.ap_name_ie_hex(opts and opts.device_name)
+			end
+			extra.vendor_elements = #ies > 0 and table.concat(ies) or M.DELETE
 			if vap.hide_ssid ~= nil then
 				-- "Hide WiFi Name": leave the SSID out of beacons (clients must
 				-- know the name to associate). OpenWrt's wifi-iface option is
@@ -2423,33 +2449,6 @@ function M.apply_config(resp, cfg, opts)
 			end
 			if vap.ratelimit_up_kbps then
 				extra.openuf_ratelimit_up = vap.ratelimit_up_kbps
-			end
-			if vap.advertise_ap_name then
-				-- "Show Access Point Name in Beacon" -- CONFIRMED (via
-				-- decompiling the controller) to require a device-reported
-				-- wifi_caps2 capability bit before the controller even
-				-- pushes this field at all; see inform.lua's build_json
-				-- for that side. There's no standalone "put this string in
-				-- a beacon IE" hostapd option, but there IS a real,
-				-- standard mechanism for broadcasting a human-readable
-				-- device name in every beacon: the Wi-Fi Alliance WPS/WSC
-				-- information element's Device Name attribute, which
-				-- hostapd includes automatically once WPS is active
-				-- (confirmed via hostapd's own README-WPS and OpenWrt's
-				-- documented wifi-iface options: wps_device_name maps
-				-- directly to hostapd's device_name). ap_setup_locked=1 is
-				-- a standard hostapd/WPS hardening flag that disables
-				-- PIN-based external registrar enrollment -- set
-				-- unconditionally here to minimize the WPS surface this
-				-- opens to only what's needed for the name broadcast,
-				-- since no push-button/PIN config method is ever enabled.
-				-- NOT independently confirmed against genuine Ubiquiti
-				-- hardware (no real device available to capture from) --
-				-- this is the standards-based mechanism for the stated
-				-- goal, not a verified replica of Ubiquiti's own
-				-- implementation.
-				extra.wps_device_name = (opts and opts.device_name) or "openUF"
-				extra.ap_setup_locked = "1"
 			end
 			-- NOT written: SAE anti-clogging / sync time. Both are real
 			-- hostapd config keys, but OpenWrt exposes neither as a

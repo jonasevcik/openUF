@@ -939,7 +939,7 @@ operator view in [USAGE.md](USAGE.md).
 | 23 | Minimum RSSI | `stamgr.<n>.*`; outbound `min_rssi`/`min_rssi_enabled` | ✅ Enforcement follows the firmware (hostapd refuses below threshold + 3 dB; kick after 30 s below), and the refusal reaching live hostapd and its teardown are hardware-confirmed. ⚠️ A refused or kicked client is unit-tested only |
 | 24 | Security tab WPA2/WPA3 protocol options | **None** | ℹ️ Not capability-driven from anything openUF sends: the dropdown's options come from the controller's own per-model database, keyed on the reported `model`/`platform`. `SECURITY_MAP` is a one-way map of a choice already made |
 | 25 | Band Steering / BSS Transition / DTIM | `wireless.<n>.no2ghz_oui` / `aaa.<n>.bss_transition` / `.dtim_period` | ✅ All three by before/after diff, and **a real client steered 2.4 → 5 GHz**: `BSS-TM-RESP status_code=0` naming the 5 GHz BSSID, then `associated` on the other radio in the same second, `auth_alg=ft`. Two negative results worth keeping: usteer's `roam_events` counters stay 0 through a BTM band steer, and every client that was *not* steered had a visible reason (no 5 GHz sighting, or the BSS-Transition bit clear) |
-| 26 | Show AP Name in Beacon | `wifi_caps2` `0x40` → `wireless.<n>.advertise_ap_name` | ⚠️ Wire and gate confirmed; **the OpenWrt side does not work and is not implemented.** `ap.uc` emits the WSC block carrying `device_name` only under `wps_possible && length(config_methods)`, and `config_methods` comes solely from `wps_pushbutton`/`wps_label`. Turning WPS on for a cosmetic feature trades a real security surface — deliberately not done |
+| 26 | Show AP Name in Beacon | `wifi_caps2` `0x40` → `wireless.<n>.advertise_ap_name` | ⚠️ Wire and gate confirmed; not yet seen on air (no home WLAN has the toggle on). Firmware-confirmed for U6-LR 6.7.54: `ubntbox` hex-encodes `resolv.host.1.name` into `iwpriv <bss> set ubnt_ad_ap_name=` per WLAN with the toggle on (empty when off, nothing at all without a name), and `ax_wifi.ko` `Set_Ubnt_Advertisement_AP_Name_Proc` beacons `dd <n+4> 00 15 6d 01 <name>`, n ≤ 124. `sanitize_cfg` (`unifi_util_funcs.sh`) cleans the name first: `echo ${HOST} \| sed 's/[^a-zA-Z0-9_. -]//g'`, blank → `UBNT`. openUF builds the same element into `vendor_elements` after the sibling tag. Not the WPS Device Name: `ap.uc` emits WSC only with WPS itself on |
 | 27 | SAE tuning | `aaa.<n>.sae.anti_clogging`/`.sync`/`.has_groups`/`.groups.<k>.group` | ✅ Hardware-confirmed. They are no wifi-iface option: the per-BSS raw-line list is `hostapd_bss_options`, while radio-level `hostapd_options` is silently ignored for a BSS |
 | 27b | SAE station keys | `aaa.<n>.sae.psk.<k>.{psk,mac,vlan,id}` | ✅ Wire → UCI → hostapd on both APs, all radios, with VLAN netdevs bridged and removed again on delete. ⚠️ No client joined |
 | 28 | PMF (802.11w) / Multicast Enhancement | `aaa.<n>.pmf.status`/`.pmf.mode`; `wireless.<n>.mcast.enhance` | ✅ |
@@ -1124,8 +1124,10 @@ list comes from the `fw-update.ui.com` firmware API.
 - **What the plaintext firmware cannot settle.** UAP BZ2 4.0.15 predates OWE, PPSK, WPA3 and FT
   over SAE, Airtime Fairness off, the AP name in the beacon, Roaming Assistant, `country_beacon`,
   `tdls_prohibit`, `p2p` and band steering's Balance mode. 6.8.2 covers much of that, but it is
-  Wi-Fi 5 MIPS hardware; for a Wi-Fi 6/7 behaviour the controller jar and real hardware are the
-  only sources.
+  Wi-Fi 5 MIPS hardware. One Wi-Fi 6 image is plaintext too: U6-LR (`UALR6v2`) 6.7.54, MT7622
+  ARM64, a FIT image whose lzma kernel carries the rootfs as an initramfs cpio, with an unstripped
+  driver (`ax_wifi.ko`). U7 Pro 8.7.11's rootfs is not. Beyond those, the controller jar and real
+  hardware are the only sources.
 - **PoE self-reporting** could be reopened if the validation environment ever gains a real
   switch container, or if a non-Parent-Device UI surface for those fields is found.
 - **A real client on each ⚠️ path.** The outstanding ones, each named in its matrix row: a

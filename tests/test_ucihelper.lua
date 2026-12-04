@@ -2436,9 +2436,28 @@ return {
 		end
 	},
 	{
-		name = "ucihelper: apply_config sets wps_device_name/ap_setup_locked when advertise_ap_name is on",
+		-- U6-LR 6.7.54 ax_wifi.ko Set_Ubnt_Advertisement_AP_Name_Proc: dd,
+		-- n+4, 00 15 6d 01, then the name; at most 124 bytes of it.
+		name = "ucihelper: ap_name_ie_hex builds the firmware's Ubiquiti AP-name element",
+		fn = function()
+			assert_eq(ucihelper.ap_name_ie_hex("Lab"), "dd0700156d014c6162", "dd 07 00:15:6d 01 'Lab'")
+			assert_eq(ucihelper.ap_name_ie_hex("AP 1"), "dd0800156d0141502031", "length is name + 4")
+			assert_eq(ucihelper.ap_name_ie_hex(""), nil, "empty name: no element")
+			assert_eq(ucihelper.ap_name_ie_hex(nil), nil, "no name: no element")
+			assert_eq(ucihelper.ap_name_ie_hex(42), nil, "not a string: no element")
+			local long = ucihelper.ap_name_ie_hex(string.rep("a", 130))
+			assert_eq(long:sub(1, 12), "dd8000156d01", "cut to 124 bytes: length byte 0x80")
+			assert_eq(#long, 2 * (2 + 128), "the whole element is 130 bytes")
+			assert_eq(long, ucihelper.ap_name_ie_hex(string.rep("a", 124)), "the first 124 bytes")
+			assert_eq(ucihelper.ap_name_ie_hex(string.rep("b", 124)):sub(1, 4), "dd80",
+				"124 bytes fit whole")
+		end
+	},
+	{
+		name = "ucihelper: apply_config beacons the AP name after the sibling IE when advertise_ap_name is on",
 		fn = function()
 			with_ucihelper(function(db)
+				local peer = "dd0d026f556f55460100005e005320"
 				local resp = {
 					radio_table = {},
 					vap_table = {
@@ -2446,45 +2465,38 @@ return {
 						 x_passphrase = "hunter22", advertise_ap_name = true},
 					},
 				}
-				ucihelper.apply_config(resp, nil, {device_name = "Living-Room-AP"})
+				ucihelper.apply_config(resp, nil, {device_name = "Hall", peer_ie = peer})
 				local s = db.wireless.openuf_radio0_corp
-				assert_eq(s.wps_device_name, "Living-Room-AP", "WPS device name from opts.device_name")
-				assert_eq(s.ap_setup_locked, "1", "PIN-based WPS enrollment locked out")
+				assert_eq(s.vendor_elements, peer .. "dd0800156d0148616c6c", "both elements, sibling first")
+				assert_eq(s.wps_device_name, nil, "no WPS device name")
+				assert_eq(s.ap_setup_locked, nil, "no WPS setup lock")
+				ucihelper.apply_config(resp, nil, {device_name = "Hall"})
+				assert_eq(db.wireless.openuf_radio0_corp.vendor_elements, "dd0800156d0148616c6c",
+					"the name alone without an identity MAC")
 			end)
 		end
 	},
 	{
-		name = "ucihelper: apply_config defaults wps_device_name to 'openUF' without opts.device_name",
+		name = "ucihelper: apply_config beacons no name without one, or with advertise_ap_name off",
 		fn = function()
 			with_ucihelper(function(db)
-				local resp = {
-					radio_table = {},
-					vap_table = {
-						{ssid = "corp", radio = "radio0", security = "wpa2",
-						 x_passphrase = "hunter22", advertise_ap_name = true},
-					},
-				}
-				ucihelper.apply_config(resp, nil)
-				local s = db.wireless.openuf_radio0_corp
-				assert_eq(s.wps_device_name, "openUF", "falls back to 'openUF'")
-			end)
-		end
-	},
-	{
-		name = "ucihelper: apply_config omits wps_device_name/ap_setup_locked when advertise_ap_name is off",
-		fn = function()
-			with_ucihelper(function(db)
-				local resp = {
-					radio_table = {},
-					vap_table = {
-						{ssid = "corp", radio = "radio0", security = "wpa2",
-						 x_passphrase = "hunter22"},
-					},
-				}
-				ucihelper.apply_config(resp, nil, {device_name = "Living-Room-AP"})
-				local s = db.wireless.openuf_radio0_corp
-				assert_eq(s.wps_device_name, nil, "no WPS device name written")
-				assert_eq(s.ap_setup_locked, nil, "no ap_setup_locked written")
+				local peer = "dd0d026f556f55460100005e005320"
+				local on = {ssid = "corp", radio = "radio0", security = "wpa2",
+					x_passphrase = "hunter22", advertise_ap_name = true}
+				local off = {ssid = "guest", radio = "radio0", security = "wpa2",
+					x_passphrase = "hunter22", advertise_ap_name = false}
+				local unset = {ssid = "iot", radio = "radio0", security = "wpa2",
+					x_passphrase = "hunter22"}
+				local resp = {radio_table = {}, vap_table = {on, off, unset}}
+				ucihelper.apply_config(resp, nil, {peer_ie = peer})
+				assert_eq(db.wireless.openuf_radio0_corp.vendor_elements, peer,
+					"no controller name: no element")
+				assert_eq(db.wireless.openuf_radio0_corp.wps_device_name, nil, "and no stand-in name")
+				ucihelper.apply_config(resp, nil, {device_name = "Hall", peer_ie = peer})
+				assert_eq(db.wireless.openuf_radio0_guest.vendor_elements, peer, "toggle off: no name")
+				assert_eq(db.wireless.openuf_radio0_iot.vendor_elements, peer, "toggle absent: no name")
+				ucihelper.apply_config(resp, nil, {})
+				assert_eq(db.wireless.openuf_radio0_corp.vendor_elements, nil, "nothing to beacon: removed")
 			end)
 		end
 	},

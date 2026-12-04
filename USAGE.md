@@ -1118,12 +1118,20 @@ hears it reports that BSS as a UniFi AP of the site; it then leaves the Environm
 a real UniFi AP's would. openUF also recognises a genuine UniFi AP from the Ubiquiti element
 it beacons (OUI `00:15:6d`, its device MAC in TLV `0x81`), so on a mixed site openUF reports it
 as a UniFi AP of the site. The reverse does not hold: a real UniFi AP still reports openUF APs
-as third-party, since openUF does not beacon Ubiquiti's element. A UniFi AP that belongs to a
+as third-party, since openUF does not beacon Ubiquiti's sibling element. A UniFi AP that belongs to a
 different site is tagged too; the controller finds no such device in this site and falls back
 to its usual SSID check, so it changes nothing there. The element is read once per BSSID,
 not every heartbeat: a sibling's tag is kept for an hour, and a BSS without one is read again
 after ten minutes. So an AP that starts beaconing the element under a BSSID already seen (a
 neighbour just switched to openUF) can stay flagged for up to ten minutes.
+
+**Show Access Point Name in Beacon** (per WLAN, in the controller) adds the firmware's own
+element after the sibling one: Ubiquiti OUI `00:15:6d`, type `01`, then the device name as the
+controller sends it in `resolv.host.1.name`, cleaned as the firmware cleans it (whitespace runs
+collapsed, anything outside `a-z A-Z 0-9 _ . -` and space dropped, `UBNT` if nothing is left)
+and cut at 124 bytes. With no name pushed, no element is sent. It is not the WPS Device Name,
+and WPS stays off. Check it with `grep vendor_elements /var/run/hostapd-phy*.conf`: a BSS with
+the toggle on carries `…00156d01<name in hex>`.
 
 openUF closes that gap the way Ubiquiti's Channel AI describes — *"neighbor reports and
 automated RRM scans"* — rather than by scanning. Every `rrm_request_interval` seconds

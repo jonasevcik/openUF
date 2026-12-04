@@ -8861,6 +8861,26 @@ return {
 		end
 	},
 	{
+		-- U6-LR 6.7.54 unifi_util_funcs.sh sanitize_cfg, run on every config
+		-- before ubntbox reads it: `echo ${HOST} | sed 's/[^a-zA-Z0-9_. -]//g'`,
+		-- blank -> UBNT.
+		name = "net push: resolv.host.1.name is cleaned as the firmware cleans it",
+		fn = function()
+			local function name(v)
+				return inform._parse_net_system_cfg("resolv.host.1.name=" .. v).device_name
+			end
+			assert_eq(name("Living Room_AP-2.1"), "Living Room_AP-2.1", "allowed characters kept")
+			assert_eq(name("Caf\195\169 #1"), "Caf 1", "anything else dropped, byte by byte")
+			assert_eq(name("  a \t  b  "), "a b", "whitespace runs collapse and the ends are trimmed")
+			assert_eq(name("a ! b"), "a  b", "collapsed before the strip, as echo runs first")
+			assert_eq(name("a\rb"), "ab", "only IFS whitespace splits; a CR is stripped")
+			assert_eq(name("!!!"), "UBNT", "nothing left: the firmware's default")
+			assert_eq(name(""), "UBNT", "present but blank: the default too")
+			assert_nil(inform._parse_net_system_cfg("wireless.1.ssid=x").device_name,
+				"absent: no name")
+		end
+	},
+	{
 		name = "net push: a DHCP push and a blob with none of these keys",
 		fn = function()
 			local dh = inform._parse_net_system_cfg("dhcpc.1.status=enabled\nnetconf.1.ip=192.0.2.7")

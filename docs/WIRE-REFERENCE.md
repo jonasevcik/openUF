@@ -1596,7 +1596,7 @@ netconf.1.netmask=255.255.255.0
 netconf.1.autoip.status=disabled
 route.1.gateway=172.19.0.1
 resolv.nameserver.1.ip=192.168.1.1
-resolv.host.1.name=<device name>      # also the source for wps_device_name
+resolv.host.1.name=<device name>      # also the name advertise_ap_name beacons
 dhcpc.status=enabled
 dhcpc.1.status / dhcpc.1.devname      # the actual DHCP-vs-static signal
 ```
@@ -3056,7 +3056,6 @@ mistakes them for measured values.
 | `spectrum_scanning` | `true` only in the inform between the spectrum-scan cmd and its sweep |
 | `lldp_table[].is_wired` = `true` | LLDP is inherently a wired-link protocol |
 | `model` / `platform` / `version` / `required_version` / `bootrom_version` | The emulated UniFi identity from `ufmodel/*.lua` — deliberately not the host hardware. This is the point of the project, not an accidental approximation |
-| `wps_device_name` / `ap_setup_locked` | Standards-based rather than Ubiquiti-derived, and inert: OpenWrt never emits the WPS block that would carry them |
 
 Everything not listed above is measured from the running system.
 
