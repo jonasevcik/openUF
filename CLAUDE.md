@@ -119,9 +119,12 @@ Put every verification step into a tier and name the tier:
 - Commit message: subject + body + `Co-Authored-By` trailer only. No session URL.
 - **Public repo: never commit real MACs or IPs.** Map to `192.0.2.N` (mgmt LAN),
   `198.51.100.N` (other VLANs), `00:00:5e:00:53:0X` (MACs), one placeholder per real
-  value. Before every commit:
-  `git diff --cached -U0 | grep "^+" | grep -nE "192\.168\.|([0-9a-f]{2}:){5}[0-9a-f]{2}"`
-  and check the message too.
+  value. Before every commit, list the distinct matches and check each one:
+  `git diff --cached -U0 | grep "^+" | grep -oiE "192\.168\.|([0-9a-f]{2}[:-]){5}[0-9a-f]{2}|(^|[^0-9a-f])[0-9a-f]{12}([^0-9a-f]|$)" | sort | uniq -c`
+  It is case-insensitive and catches bare 12-digit MACs (a NAS-Identifier, `$bssid`): a real
+  upper-case BSSID slipped past the old lower-case pattern into public `main`. Run it over
+  the message too, and before a push over `git diff origin/main..` — as its own step,
+  never chained to the push.
 - A feature or confidence change updates **README.md** (capability table, ✅ live-confirmed
   / ⚠️ unconfirmed + reason) **and USAGE.md** (config keys, deps, UCI mapping,
   troubleshooting) in the same commit. Wire keys go in `docs/WIRE-REFERENCE.md`, evidence in
