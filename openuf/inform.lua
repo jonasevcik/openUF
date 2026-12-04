@@ -58,6 +58,7 @@ local wlansched = _require_sibling("wlansched")
 local stun      = _require_sibling("stun")
 local shaper    = _require_sibling("shaper")
 local rrbguard  = _require_sibling("rrbguard")
+local das       = _require_sibling("das")
 
 local M = {}
 local util = package.loaded["openuf.util"]
@@ -95,6 +96,8 @@ M._assoctrack = assoctrack
 M._guestportal = guestportal
 M._satisfaction = satisfaction
 M._stun      = stun
+M._das       = das
+das._md5, das._hmac_md5 = crypto.md5, crypto.hmac_md5
 M._rrbguard  = rrbguard
 
 -- In-memory only: 802.11k beacon-report neighbours, keyed by BSSID, plus the
@@ -2138,12 +2141,10 @@ function M.build_json(st, cfg, ufhw)
 		-- com/ubnt/service/config/VAZShipWTNxlo:567), and with it a WLAN
 		-- whose RADIUS profile has accounting on, and which has either
 		-- "RADIUS DAS" or Hotspot 2.0 enabled, gets
-		-- aaa.<n>.radius.das.{status,port,client,secret}. Claimed since
-		-- 2026-10-27: openUF needs no CoA listener of its own, because
-		-- hostapd IS one -- radius_das_port/radius_das_client are real
-		-- wifi-iface options on 25.12, and a Disconnect-Request from the
-		-- RADIUS server then deauthenticates the station. See _wire_radius
-		-- for the keys, and for why radius.dad.* is declined.
+		-- aaa.<n>.radius.das.* and radius.dad.*. Claimed since 2026-10-27.
+		-- hostapd is the listener (radius_das_port/radius_das_client), behind
+		-- openUF's DAS dispatcher (das.lua) as on UniFi firmware. See
+		-- _wire_radius for the keys.
 		-- Bit 0x80000000 (Integer.MIN_VALUE): MAC-based VLANs, the per-client
 		-- "Virtual Network Override". Device.supportsMacBasedVlans() =
 		-- hasFirmwareCapability(Integer.MIN_VALUE), and the emitter
@@ -2248,8 +2249,9 @@ function M.build_json(st, cfg, ufhw)
 		--
 		-- What claiming it actually changes on the wire: for a RADIUS server
 		-- whose profile has TLS on, the controller adds
-		-- aaa.<n>.radius.{auth,acct}.<k>.{ca_cert,client_cert,private_key,
-		-- private_key_passwd} -- FILENAMES of files it transfers by another
+		-- aaa.<n>.radius.{auth,acct}.<k>.{tls,ca_cert,client_cert,
+		-- private_key,private_key_passwd} -- tls=enabled and the FILENAMES of
+		-- files it transfers by another
 		-- channel. _wire_radius drops such a server with a log rather than
 		-- speaking plain RADIUS to a RadSec port. That is strictly better
 		-- than the behaviour without the bit, where the same server arrives
@@ -2540,16 +2542,13 @@ end
 -- Since 2026-10-27 this also carries RADIUS MAC authentication and Dynamic
 -- Authorization; see the macacl and das blocks below.
 --
+-- Dynamic Authorization arrives in two shapes at once: radius.das.* names the
+-- first accounting server as hostapd's client directly, and radius.dad.* (with
+-- the global aaa.radius.dad.{status,port}) puts the AP's own dispatcher in
+-- front, accepting every accounting server on one port. The firmware uses the
+-- second whenever it is on, and so does openUF (das.lua).
+--
 -- Deliberately NOT read (and tested for, so nothing downstream keys on them):
---   * radius.dad.*  -- the SECOND shape of Dynamic Authorization: a top-level
---     aaa.radius.dad.{status,port,loglevel} plus per-client
---     aaa.<n>.radius.dad.client.<k>.{cidr,secret}. UAP firmware 6.8.2 turns
---     those into `radius_das_client=127.0.0.1 <secret>` -- the AP accepts the
---     request from its OWN mcad, which relays what it received from the
---     network and does the CIDR check itself. openUF has no such relay, so
---     pointing hostapd at 127.0.0.1 would make it answer nobody. The das.*
---     shape names the client directly and is the one openUF implements; the
---     controller sends both whenever either applies.
 --   * radius.macacl.{format,emptypassword} -- how the AP renders the MAC as
 --     the RADIUS User-Name/User-Password. Both are options of UniFi's own
 --     patched hostapd (6.8.2 writes `macaddr_format=%s` from a printf format
@@ -2559,17 +2558,17 @@ end
 --     always sends lower-case colon-separated for both attributes. A RADIUS
 --     server configured for another format will reject the client, so this is
 --     a real limitation rather than a cosmetic one -- see USAGE.md.
---   * radius.auth|acct.<k>.{ca_cert,client_cert,private_key,private_key_passwd}
---     -- RadSec. The controller sends only FILENAMES, for files it transfers
---     by another channel, so it cannot be completed here. Their presence is
---     what marks a server as RadSec (there is no .tls key), and such a server
---     is dropped rather than contacted with its secret in the clear. They
---     arrive only because openUF claims fw2_caps 0x80000 for the Passpoint
---     gate; see build_json.
+--   * radius.auth|acct.<k>.{tls,ca_cert,client_cert,private_key,private_key_passwd}
+--     -- RadSec. The controller sends tls=enabled and only the certificates'
+--     FILENAMES, for files it transfers by another channel, and OpenWrt's
+--     hostapd speaks no RADIUS over TLS (UAP 6.8.2's writes
+--     auth_server_type=TLS). Such a server is dropped rather than contacted
+--     with its secret in the clear. They arrive only because openUF claims
+--     fw2_caps 0x80000 for the Passpoint gate; see build_json.
 --
 -- Returns a table, or nil plus a reason naming what was missing. Secrets are
 -- never written to any log line.
-local function _wire_radius(a)
+local function _wire_radius(a, dad_port)
 	local function servers(kind, default_port)
 		local idxs = {}
 		for k in pairs(a) do
@@ -2583,13 +2582,12 @@ local function _wire_radius(a)
 			local ip, secret = a[pfx .. "ip"], a[pfx .. "secret"]
 			local port = _wire_posint(a[pfx .. "port"]) or default_port
 			local why
-			-- RadSec. There is NO aaa.<n>.radius.<kind>.<k>.tls key: the
-			-- emitter writes only the cert FILENAMES, and only when
-			-- supportsRadSec() (fw2_caps 0x80000, which openUF claims for the
-			-- Passpoint gate -- see build_json). Their presence is therefore
-			-- the whole discriminator, and the server is dropped rather than
-			-- contacted with a shared secret in the clear.
-			if a[pfx .. "ca_cert"] or a[pfx .. "client_cert"]
+			-- RadSec: tls=enabled, written by the controller together with the
+			-- certificate filenames (VAZShipWTNxlo), and only when the device
+			-- claims supportsRadSec() (fw2_caps 0x80000, which openUF claims
+			-- for the Passpoint gate -- see build_json). Either marks it; the
+			-- server is dropped rather than sent a shared secret in the clear.
+			if _wire_bool(a[pfx .. "tls"]) or a[pfx .. "ca_cert"] or a[pfx .. "client_cert"]
 					or a[pfx .. "private_key"] then
 				why = "RadSec (TLS) is not supported"
 			elseif not netconfig.is_ipv4(ip) then
@@ -2614,34 +2612,67 @@ local function _wire_radius(a)
 	if dynamic_vlan ~= "1" and dynamic_vlan ~= "2" then dynamic_vlan = nil end
 
 	-- Dynamic Authorization (RFC 5176): the RADIUS server may send a
-	-- Disconnect-Request or a CoA-Request for a station already online. One
-	-- client and one shared secret, which is all hostapd can express
-	-- (radius_das_client holds both, separated by a space), and all the
-	-- controller sends in this shape -- das.client is the FIRST accounting
-	-- server's address, written once (VAZShipWTNxlo:973).
-	local das
-	if _wire_bool(a["radius.das.status"]) then
-		local ip, secret = a["radius.das.client"], a["radius.das.secret"]
-		local why
-		if not netconfig.is_ipv4(ip) then
-			why = "no usable IPv4 client address"
-		elseif type(secret) ~= "string" or secret == "" or #secret > 64 then
-			why = "missing or oversized shared secret"
+	-- Disconnect-Request or a CoA-Request for a station already online.
+	-- hostapd takes one client and one shared secret (radius_das_client holds
+	-- both, separated by a space). In the direct shape that is das.client, the
+	-- FIRST accounting server, written once (VAZShipWTNxlo:973). Through the
+	-- dispatcher (dad_port set, the WLAN's radius.dad.status on) it is
+	-- 127.0.0.1 with the first usable dad client's secret, else das.secret
+	-- (U7LR 6.8.2 ubntbox), and the clients go to das.lua.
+	local function bad_secret(secret)
+		if type(secret) ~= "string" or secret == "" or #secret > 64 then
+			return "missing or oversized shared secret"
 		elseif secret:find("%c") then
 			-- The secret is the REST of the radius_das_client line, so a space
 			-- inside it is harmless; a newline would end the line and let what
 			-- follows be read as further hostapd options.
-			why = "a control character in the shared secret"
+			return "a control character in the shared secret"
+		end
+	end
+	local das
+	if _wire_bool(a["radius.das.status"]) then
+		-- The controller's own port is 3800 + the WLAN's section index, so
+		-- each BSS gets its own UDP socket. 3799 is the RFC 5176 default and
+		-- what the firmware falls back to.
+		local port = _wire_posint(a["radius.das.port"]) or "3799"
+		local why
+		if dad_port and _wire_bool(a["radius.dad.status"]) then
+			local idxs, from = {}, {}
+			for k in pairs(a) do
+				local i = k:match("^radius%.dad%.client%.(%d+)%.cidr$")
+				if i then idxs[#idxs + 1] = tonumber(i) end
+			end
+			table.sort(idxs)
+			for _, i in ipairs(idxs) do
+				local pfx = "radius.dad.client." .. i .. "."
+				local cidr, secret = a[pfx .. "cidr"], a[pfx .. "secret"]
+				local addr, bits = cidr:match("^([^/]+)/(%d+)$")
+				addr, bits = addr or cidr, tonumber(bits or "32")
+				local cwhy = bad_secret(secret)
+				if not (netconfig.is_ipv4(addr) and bits <= 32) then
+					cwhy = "not an IPv4 address or network"
+				end
+				if cwhy then
+					io.stderr:write(("inform: dropping RADIUS DAS client %d -- %s\n"):format(i, cwhy))
+				else
+					from[#from + 1] = {cidr = addr .. "/" .. bits, secret = secret}
+				end
+			end
+			local secret = from[1] and from[1].secret or a["radius.das.secret"]
+			why = bad_secret(secret)
+			if not why then
+				das = {client = "127.0.0.1", secret = secret, port = port,
+					dispatch = {port = dad_port, from = from}}
+			end
+		else
+			local ip, secret = a["radius.das.client"], a["radius.das.secret"]
+			why = bad_secret(secret)
+			if not netconfig.is_ipv4(ip) then why = "no usable IPv4 client address" end
+			if not why then das = {client = ip, secret = secret, port = port} end
 		end
 		if why then
 			io.stderr:write(("inform: ignoring RADIUS Dynamic Authorization -- %s\n")
 				:format(why))
-		else
-			-- The controller's own port is 3800 + the WLAN's section index, so
-			-- each BSS gets its own UDP socket. 3799 is the RFC 5176 default and
-			-- what the firmware falls back to.
-			das = {client = ip, secret = secret,
-				port = _wire_posint(a["radius.das.port"]) or "3799"}
 		end
 	end
 
@@ -2940,7 +2971,7 @@ end
 function M._parse_wifi_system_cfg(sys_raw)
 	local aaa, wireless, radio, stamgr, macacl = {}, {}, {}, {}, {}
 	local global_countrycode = nil
-	local qos_vap = {}
+	local qos_vap, dad = {}, {}
 	for line in (sys_raw .. "\n"):gmatch("([^\n]*)\n") do
 		-- qos.vap.<m>: "WiFi Speed Limit". Needs its own pattern rather than
 		-- the generic <section>.<idx>.<key> one below, since the index sits a
@@ -2993,6 +3024,9 @@ function M._parse_wifi_system_cfg(sys_raw)
 		if not section then
 			local cc = line:match("^radio%.countrycode=(%d+)$")
 			if cc then global_countrycode = tonumber(cc) end
+			-- aaa.radius.dad.{status,port}: the AP-wide DAS dispatcher.
+			local dk, dv = line:match("^aaa%.radius%.dad%.(%a+)=(.*)$")
+			if dk then dad[dk] = dv end
 		end
 	end
 
@@ -3002,6 +3036,9 @@ function M._parse_wifi_system_cfg(sys_raw)
 		table.sort(keys)
 		return keys
 	end
+
+	-- The dispatcher's port, while the controller has it on.
+	local dad_port = _wire_bool(dad.status) and (_wire_posint(dad.port) or "3799") or nil
 
 	local radio_table = {}
 	for _, idx in ipairs(sorted_indices(radio)) do
@@ -3283,7 +3320,7 @@ function M._parse_wifi_system_cfg(sys_raw)
 		-- why the WLAN need not be Enterprise for _wire_radius to have work.
 		local mac_auth = _wire_bool(a["radius.macacl.status"]) or false
 		local radius, radius_err
-		if is_enterprise or mac_auth then radius, radius_err = _wire_radius(a) end
+		if is_enterprise or mac_auth then radius, radius_err = _wire_radius(a, dad_port) end
 		if is_enterprise and not radius and w.ssid then
 			io.stderr:write(("inform: skipping WLAN %q -- WPA-Enterprise (%s): %s\n")
 				:format(w.ssid, (akm:gsub("^%s+", "")), radius_err))
@@ -4737,6 +4774,7 @@ function M.handle_response(json_str, st, cfg)
 							device_name = device_name, keep_vlans = port_vlans,
 							peer_ie = M._sysinfo.peer_ie_hex(st and st.mac)})
 					M._deny_reloaded()   -- apply_config ran `wifi reload`
+					pcall(M._das_sync)
 				end
 			end
 
@@ -5778,6 +5816,52 @@ function M._stun_wake()
 	return ok and wake == true
 end
 
+-- The RADIUS DAS dispatcher (das.lua): listening while a WLAN's DAS goes
+-- through it, on the port the controller named; the plan re-read from UCI
+-- after every push and at start.
+M._das_srv  = nil
+M._das_plan = {}
+function M._das_sync()
+	local ufuci = M._ucihelper
+	local port, entries
+	if ufuci and ufuci.das_plan then
+		local ok, p, e = pcall(ufuci.das_plan)
+		if ok then port, entries = p, e end
+	end
+	M._das_plan = M._das.compile(entries)
+	if #M._das_plan == 0 then port = nil end
+	if port and not (M._das._md5 and M._das._md5("")) then
+		io.stderr:write("das: no MD5 (lua-openssl) -- RADIUS Dynamic Authorization is off\n")
+		port = nil
+	end
+	local srv = M._das_srv
+	if srv and srv.port ~= port then
+		M._das.close(srv)
+		M._das_srv = nil
+		io.stderr:write("das: stopped listening on UDP " .. srv.port .. "\n")
+	end
+	if port and not M._das_srv then
+		local ok, s, err = pcall(M._das.open, M._socket(), port)
+		if ok and s then
+			M._das_srv = s
+			io.stderr:write("das: listening on UDP " .. port .. " for " .. #M._das_plan
+				.. " WLAN(s)\n")
+		else
+			io.stderr:write("das: cannot listen on UDP " .. port .. ": "
+				.. tostring(ok and err or s) .. "\n")
+		end
+	end
+end
+
+-- The NAS-Identifier a dispatcher entry answers to: the pushed one, else
+-- what hostapd uses then, its BSSID.
+function M._das_nas(e)
+	if e.nas_id then return e.nas_id end
+	local ifname = M._ucihelper.get_ifname_for_vap(e.device, e.ssid)
+	if not util.valid_ifname(ifname) then return nil end
+	return M._das.bssid_nas(M._read_file("/sys/class/net/" .. ifname .. "/address"))
+end
+
 -- Sleep for wait seconds. Meanwhile answer guests while the portal listens,
 -- and end early when the STUN socket says to inform now.
 function M._idle(socket, wait)
@@ -5791,18 +5875,29 @@ function M._idle(socket, wait)
 		local step = fast and math.min(left, M.ROAM_POLL_S) or left
 		local server = server_ok and M._guest_server or nil
 		local stun_sock = M._stun_c and M._stun_c.sock
-		if not server and not stun_sock then
+		local das_srv = M._das_srv
+		if not server and not stun_sock and not das_srv then
 			socket.select(nil, nil, step)
 			if not fast then return end
 		else
 			local list = {}
 			if server then list[#list + 1] = server end
 			if stun_sock then list[#list + 1] = stun_sock end
+			if das_srv then
+				local _, soonest = M._das.sockets(das_srv, list)
+				-- Not below 50 ms: a deadline already past must not spin.
+				if soonest then step = math.max(0.05, math.min(step, soonest - socket.gettime())) end
+			end
 			local r = socket.select(list, nil, step)
 			local server_r, stun_r = false, false
+			local readable = {}
 			for _, s in ipairs(r or {}) do
+				readable[s] = true
 				if s == stun_sock then stun_r = true
 				elseif s == server then server_r = true end
+			end
+			if das_srv then
+				pcall(M._das.step, das_srv, readable, M._das_plan, M._das_nas, socket.gettime())
 			end
 			if stun_r and M._stun_wake() then return end
 			if server_r then
@@ -6143,6 +6238,7 @@ function M._forget_controller(prev, cfg)
 		pcall(M._ucihelper.forget)
 		M._deny_reloaded()   -- forget ran `wifi reload`
 	end
+	pcall(M._das_sync)
 	if M._l2guard then pcall(M._l2guard.reconcile, nil, {}) end
 	if M._guestportal then pcall(M._guest_enforce, {}) end
 	if M._sysconf then pcall(M._sysconf.apply_cron, {enabled = false, jobs = {}}) end
@@ -7431,6 +7527,7 @@ function M.run(cfg, ufhw)
 	if M._guestportal and type(st.guest_portal) == "table" then
 		pcall(M._guest_enforce, st)
 	end
+	pcall(M._das_sync)
 
 	local socket = require("socket")
 	local ctx = {

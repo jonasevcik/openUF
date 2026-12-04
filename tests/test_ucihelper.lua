@@ -3281,6 +3281,59 @@ return {
 		end
 	},
 	{
+		name = "ucihelper: a WLAN behind the DAS dispatcher stores its clients, das_plan reads them back",
+		fn = function()
+			with_ucihelper(function(db)
+				silently(function()
+					ucihelper.apply_config({radio_table = {}, vap_table = {
+						{ssid = "corp", radio = "radio0", security = "wpa2-enterprise",
+						 wlanconf_id = "w1",
+						 radius = {
+							auth = {{ip = "192.0.2.10", port = "1812", secret = "a"}},
+							acct = {}, nas_id = "corp-ap",
+							das = {client = "127.0.0.1", secret = "hop secret", port = "3801",
+							       dispatch = {port = "3799", from = {
+							         {cidr = "192.0.2.11/32", secret = "c"},
+							         {cidr = "198.51.100.0/24", secret = "d d"}}}}}},
+						{ssid = "open", radio = "radio0", security = "open", wlanconf_id = "w2",
+						 mac_auth = true,
+						 radius = {
+							auth = {{ip = "192.0.2.10", port = "1812", secret = "a"}},
+							acct = {},
+							das = {client = "127.0.0.1", secret = "h2", port = "3802",
+							       dispatch = {port = "3799", from = {}}}}},
+						{ssid = "direct", radio = "radio0", security = "wpa2-enterprise",
+						 wlanconf_id = "w3",
+						 radius = {
+							auth = {{ip = "192.0.2.10", port = "1812", secret = "a"}},
+							acct = {},
+							das = {client = "192.0.2.11", secret = "b", port = "3803"}}},
+					}}, nil)
+				end)
+				local s = db.wireless.openuf_radio0_corp
+				assert_eq(s.radius_das_client, "127.0.0.1 hop secret", "hostapd hears the dispatcher")
+				assert_eq(s.openuf_das_dispatch, "3799", "the dispatcher's port")
+				assert_eq(s.openuf_das_from[2], "198.51.100.0/24 d d", "its clients")
+				assert_nil(db.wireless.openuf_radio0_direct.openuf_das_dispatch, "none for a direct one")
+				local port, plan = ucihelper.das_plan()
+				assert_eq(port, 3799, "port")
+				assert_eq(#plan, 2, "the two WLANs behind it, not the direct one")
+				local by = {}
+				for _, e in ipairs(plan) do by[e.ssid] = e end
+				assert_eq(by.corp.port, 3801, "hostapd's port")
+				assert_eq(by.corp.secret, "hop secret", "hostapd's secret")
+				assert_eq(by.corp.nas_id, "corp-ap", "the pushed NAS-Identifier")
+				assert_eq(by.corp.device, "radio0", "where its BSSID is looked up")
+				assert_eq(#by.corp.from, 2, "both clients")
+				assert_nil(by.open.nas_id, "none pushed: the BSSID")
+				assert_eq(#by.open.from, 0, "no clients")
+			end)
+			with_ucihelper(function()
+				assert_nil(ucihelper.das_plan(), "no WLAN, no port")
+			end)
+		end
+	},
+	{
 		name = "ucihelper: apply_config writes wpa_group_rekey and leaves it alone when absent",
 		fn = function()
 			for _, c in ipairs({{"3600", "3600"}, {"0", "0"}, {nil, nil}}) do

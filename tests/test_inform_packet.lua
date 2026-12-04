@@ -1694,6 +1694,8 @@ return {
 				.. "aaa.1.radius.auth.2.ip=192.0.2.20\naaa.1.radius.auth.2.secret=\n"
 				.. "aaa.1.radius.auth.5.ip=192.0.2.50\naaa.1.radius.auth.5.secret=e\n"
 				.. "aaa.1.radius.auth.5.ca_cert=ca.pem\n"
+				.. "aaa.1.radius.auth.6.ip=192.0.2.60\naaa.1.radius.auth.6.secret=f\n"
+				.. "aaa.1.radius.auth.6.tls=enabled\n"
 				.. "wireless.1.ssid=corp\nwireless.1.parent=radio0\n"
 			local vap_table
 			local logged = with_stderr(function()
@@ -1707,6 +1709,8 @@ return {
 				"no secret value is ever logged")
 			local auth = vap_table[1].radius.auth
 			assert_eq(#auth, 2, "the malformed, secretless and RadSec servers are dropped")
+			assert_contains(logged, "dropping RADIUS auth server 6 -- RadSec",
+				"tls=enabled alone marks RadSec")
 			assert_eq(auth[1].ip, "192.0.2.10", "index 1 first")
 			assert_eq(auth[2].ip, "192.0.2.30", "then index 3")
 			assert_eq(auth[1].port, "1812", "an absent port defaults to 1812")
@@ -1948,11 +1952,13 @@ return {
 		end
 	},
 	{
-		name = "inform packet: Dynamic Authorization is read in the das shape only",
+		name = "inform packet: Dynamic Authorization goes direct, or through the dispatcher when on",
 		fn = function()
-			-- The controller sends CoA/Disconnect twice over: the das.* shape names
-			-- the client directly, the dad.* shape expects the AP's own daemon to
-			-- relay it from 127.0.0.1. openUF has no relay, so only das.* is read.
+			-- The controller sends CoA/Disconnect twice over: das.* names the first
+			-- accounting server as hostapd's client, dad.* (with the global
+			-- aaa.radius.dad.*) puts the AP's dispatcher in front of every one.
+			-- The firmware (U7LR 6.8.2 ubntbox) takes the second whenever both the
+			-- global and the WLAN's dad.status are on.
 			local base = "aaa.1.ssid=corp\naaa.1.wpa=2\naaa.1.wpa.key.1.mgmt=WPA-EAP\n"
 				.. "aaa.1.radius.auth.1.ip=192.0.2.10\naaa.1.radius.auth.1.secret=a\n"
 			local tail = "wireless.1.ssid=corp\nwireless.1.parent=radio0\n"
@@ -1965,15 +1971,54 @@ return {
 				assert_eq(#vt, 1, "provisioned")
 				return vt[1].radius, logged
 			end
-			local rad = r("aaa.1.radius.das.status=enabled\naaa.1.radius.das.port=3801\n"
+			local das_both = "aaa.1.radius.das.status=enabled\naaa.1.radius.das.port=3801\n"
 				.. "aaa.1.radius.das.client=192.0.2.11\naaa.1.radius.das.secret=b\n"
 				.. "aaa.1.radius.dad.status=enabled\n"
+				.. "aaa.1.radius.dad.client.2.cidr=198.51.100.0/24\n"
+				.. "aaa.1.radius.dad.client.2.secret=d d\n"
 				.. "aaa.1.radius.dad.client.1.cidr=192.0.2.11/32\n"
-				.. "aaa.1.radius.dad.client.1.secret=c\n")
+				.. "aaa.1.radius.dad.client.1.secret=c\n"
+				.. "aaa.1.radius.dad.client.3.cidr=192.0.2.0/33\n"
+				.. "aaa.1.radius.dad.client.3.secret=e\n"
+				.. "aaa.1.radius.dad.client.4.cidr=192.0.2.12\n"
+				.. "aaa.1.radius.dad.client.4.secret=f\n"
+			-- The global off (or absent): the direct shape.
+			local rad = r(das_both)
 			assert_eq(rad.das.client, "192.0.2.11", "the client the server will call from")
 			assert_eq(rad.das.secret, "b", "its shared secret")
 			assert_eq(rad.das.port, "3801", "the controller's own port (3800 + index)")
-			assert_nil(rad.dad, "the dad shape derives nothing")
+			assert_nil(rad.das.dispatch, "no dispatcher")
+			assert_nil(r("aaa.radius.dad.status=disabled\naaa.radius.dad.port=3799\n"
+				.. das_both).das.dispatch, "nor with the global off")
+			-- The global on: hostapd hears only 127.0.0.1, with the first
+			-- usable client's secret; the dispatcher gets every usable client.
+			local logged
+			rad, logged = r("aaa.radius.dad.status=enabled\naaa.radius.dad.port=3799\n" .. das_both)
+			assert_eq(rad.das.client, "127.0.0.1", "hostapd's only client is the dispatcher")
+			assert_eq(rad.das.secret, "c", "with client 1's secret, the lowest index")
+			assert_eq(rad.das.port, "3801", "hostapd keeps its own port")
+			assert_eq(rad.das.dispatch.port, "3799", "the dispatcher listens on the global port")
+			local from = rad.das.dispatch.from
+			assert_eq(#from, 3, "clients 1, 2 and 4; the /33 is dropped")
+			assert_eq(from[1].cidr, "192.0.2.11/32", "in index order")
+			assert_eq(from[2].cidr, "198.51.100.0/24", "a network")
+			assert_eq(from[2].secret, "d d", "a space in a secret is kept")
+			assert_eq(from[3].cidr, "192.0.2.12/32", "a bare address is a /32")
+			assert_contains(logged, "dropping RADIUS DAS client 3", "the dropped one is named")
+			assert_true(logged:find("=e", 1, true) == nil, "not its secret")
+			assert_eq(r("aaa.radius.dad.status=enabled\n" .. das_both).das.dispatch.port, "3799",
+				"no global port: 3799")
+			-- The WLAN's own dad.status off: direct, as the firmware does.
+			rad = r("aaa.radius.dad.status=enabled\naaa.radius.dad.port=3799\n"
+				.. (das_both:gsub("aaa%.1%.radius%.dad%.status=enabled\n", "")))
+			assert_eq(rad.das.client, "192.0.2.11", "direct without the WLAN's dad.status")
+			-- No usable client: das.secret for hostapd, and nobody to dispatch for.
+			rad = r("aaa.radius.dad.status=enabled\naaa.radius.dad.port=3799\n"
+				.. "aaa.1.radius.das.status=enabled\naaa.1.radius.das.port=3801\n"
+				.. "aaa.1.radius.das.client=192.0.2.11\naaa.1.radius.das.secret=b\n"
+				.. "aaa.1.radius.dad.status=enabled\n")
+			assert_eq(rad.das.secret, "b", "das.secret without a dad client")
+			assert_eq(#rad.das.dispatch.from, 0, "and an empty client list")
 			-- RFC 5176's default, and the firmware's fallback.
 			assert_eq(r("aaa.1.radius.das.status=enabled\n"
 				.. "aaa.1.radius.das.client=192.0.2.11\n"
@@ -7281,6 +7326,105 @@ return {
 				assert_eq(table.concat(selects, ","), "1@10,1@8", "it keeps waiting for the rest")
 			end)
 			inform._stun_c = nil
+			if not ok then error(err, 0) end
+		end
+	},
+	{
+		name = "inform: _das_sync listens while a WLAN is behind the dispatcher, on its port",
+		fn = function()
+			local opened, closed = {}, 0
+			local fake = {udp = function()
+				local u = {}
+				function u:setsockname(_, port) opened[#opened + 1] = port return 1 end
+				function u:settimeout() end
+				function u:close() closed = closed + 1 end
+				return u
+			end}
+			local ru, rs, rmd5 = inform._ucihelper, inform._socket, inform._das._md5
+			local port, entries = 3799, {{nas_id = "corp", port = 3801, secret = "h",
+				from = {"192.0.2.11/32 c"}}}
+			inform._ucihelper = {das_plan = function() return port, entries end}
+			inform._socket = function() return fake end
+			inform._das._md5 = function() return string.rep("x", 16) end
+			inform._das_srv = nil
+			local ok, err = pcall(function()
+				local log = with_stderr(inform._das_sync)
+				assert_eq(table.concat(opened, ","), "3799", "listening on the pushed port")
+				assert_contains(log, "listening on UDP 3799 for 1 WLAN(s)", "said")
+				assert_eq(inform._das_plan[1].from[1].secret, "c", "the plan compiled")
+				with_stderr(inform._das_sync)
+				assert_eq(#opened, 1, "a push that changes nothing keeps the socket")
+				port = 1700
+				with_stderr(inform._das_sync)
+				assert_eq(table.concat(opened, ","), "3799,1700", "a new port, a new socket")
+				assert_eq(closed, 1, "the old one closed")
+				entries = {}
+				log = with_stderr(inform._das_sync)
+				assert_nil(inform._das_srv, "no WLAN behind it: not listening")
+				assert_contains(log, "stopped listening on UDP 1700", "said")
+				entries = {{port = 3801, secret = "h", from = {}}}
+				inform._das._md5 = function() return nil end
+				log = with_stderr(inform._das_sync)
+				assert_nil(inform._das_srv, "no MD5: not listening")
+				assert_contains(log, "no MD5", "and why")
+			end)
+			inform._ucihelper, inform._socket, inform._das._md5 = ru, rs, rmd5
+			inform._das_srv, inform._das_plan = nil, {}
+			if not ok then error(err, 0) end
+		end
+	},
+	{
+		name = "inform: _idle serves the dispatcher and wakes for its deadline",
+		fn = function()
+			local t = 0
+			local listen, fwd = {}, {}
+			local selects, steps = {}, {}
+			local sock = {
+				gettime = function() return t end,
+				select = function(r, _, timeout)
+					selects[#selects + 1] = #r .. "@" .. timeout
+					if #selects == 1 then t = t + 1 return {listen} end
+					t = t + timeout
+					return {}
+				end,
+			}
+			local rd = inform._das
+			inform._das = {
+				sockets = function(_, list)
+					list[#list + 1] = listen
+					list[#list + 1] = fwd
+					-- The forward is due at 4 s and gone once stepped past it.
+					return list, t < 4 and 4 or nil
+				end,
+				step = function(_, readable, plan, nas_of, now)
+					steps[#steps + 1] = (readable[listen] and "L" or "-") .. now
+					assert_eq(nas_of, inform._das_nas, "BSSIDs looked up by inform")
+				end,
+			}
+			inform._guest_server, inform._stun_c, inform._das_srv = nil, nil, {}
+			local ok, err = pcall(inform._idle, sock, 10)
+			inform._das, inform._das_srv = rd, nil
+			if not ok then error(err, 0) end
+			assert_eq(table.concat(selects, ","), "2@4,2@3,2@6", "woken by the 4 s deadline, not 10")
+			assert_eq(table.concat(steps, ","), "L1,-4,-10", "every wake steps the dispatcher")
+		end
+	},
+	{
+		name = "inform: _das_nas is the pushed NAS-Identifier, else the VAP's BSSID",
+		fn = function()
+			local ru, rr = inform._ucihelper, inform._read_file
+			inform._ucihelper = {get_ifname_for_vap = function(dev, ssid)
+				return dev == "radio0" and ssid == "corp" and "phy0-ap1" or nil
+			end}
+			inform._read_file = function(path)
+				return path == "/sys/class/net/phy0-ap1/address" and "00:00:5E:00:53:01\n" or nil
+			end
+			local ok, err = pcall(function()
+				assert_eq(inform._das_nas({nas_id = "x"}), "x", "pushed")
+				assert_eq(inform._das_nas({device = "radio0", ssid = "corp"}), "00005e005301", "BSSID")
+				assert_nil(inform._das_nas({device = "radio1", ssid = "corp"}), "no netdev, no name")
+			end)
+			inform._ucihelper, inform._read_file = ru, rr
 			if not ok then error(err, 0) end
 		end
 	},

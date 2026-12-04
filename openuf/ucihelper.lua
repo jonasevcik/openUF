@@ -2184,6 +2184,16 @@ function M.apply_config(resp, cfg, opts)
 					extra.radius_das_client =
 						vap.radius.das.client .. " " .. vap.radius.das.secret
 					extra.radius_das_port = vap.radius.das.port
+					-- Behind the dispatcher (client 127.0.0.1): its port and
+					-- the RADIUS servers it takes requests from, as
+					-- "<cidr> <secret>", for das_plan().
+					local d = vap.radius.das.dispatch
+					if d then
+						local from = {}
+						for _, c in ipairs(d.from) do from[#from + 1] = c.cidr .. " " .. c.secret end
+						extra.openuf_das_dispatch = d.port
+						extra.openuf_das_from = from
+					end
 				end
 			end
 			-- RADIUS MAC authentication. macaddr_acl=2 is hostapd's "ask the
@@ -3147,6 +3157,27 @@ function M.wlanconf_ifnames(ids)
 		end
 	end)
 	return out
+end
+
+-- The RADIUS DAS dispatcher's plan (das.lua), read back from what
+-- apply_config wrote: its port, and per enabled openUF VAP behind it
+-- {device, ssid, nas_id (nil: the BSSID), port (hostapd's), secret
+-- (hostapd's), from = {"<cidr> <secret>", ...}}. nil port when none is.
+function M.das_plan()
+	local port, out = nil, {}
+	each_iface(function(s)
+		if s.disabled == "1" or not s.openuf_wlanconf_id or not s.openuf_das_dispatch then return end
+		local secret = type(s.radius_das_client) == "string"
+			and s.radius_das_client:match("^127%.0%.0%.1 (.+)$")
+		local hport = tonumber(s.radius_das_port)
+		if not (secret and hport) then return end
+		port = port or tonumber(s.openuf_das_dispatch)
+		local from = s.openuf_das_from
+		if type(from) ~= "table" then from = {from} end
+		out[#out + 1] = {device = s.device, ssid = s.ssid, nas_id = s.nas_identifier,
+			port = hport, secret = secret, from = from}
+	end)
+	return port, out
 end
 
 -- Every enabled openUF VAP with a WiFi Blackout Schedule, as {ifnames =,

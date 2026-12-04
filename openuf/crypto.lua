@@ -246,6 +246,21 @@ function M.aes_gcm_decrypt(key_hex, iv, ciphertext, tag, aad)
 	error("aes_gcm_decrypt: no GCM backend (install lua-openssl)")
 end
 
+-- MD5 and HMAC-MD5 of data as 16 raw bytes, for RADIUS authenticators
+-- (das.lua). nil without a binding: no CLI fallback, since a secret on a
+-- command line is visible to every local user.
+function M.md5(data)
+	if _ossl_ok then return _ossl.digest.digest("md5", data, true) end
+	if _crypto_ok and _lcrypto.digest then return _lcrypto.digest("md5", data, true) end
+	return nil
+end
+
+function M.hmac_md5(key, data)
+	if _ossl_ok then return _ossl.hmac.hmac("md5", data, key, true) end
+	if _crypto_ok and _lcrypto.hmac then return _lcrypto.hmac.digest("md5", data, key, true) end
+	return nil
+end
+
 -- Returns true if GCM is supported by the available backend
 function M.gcm_available()
 	return (_ossl_ok and _ossl.cipher ~= nil)

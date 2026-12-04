@@ -546,7 +546,7 @@ Settings carried through from the controller:
 | Enhanced Open (OWE) | `encryption=owe`, from `wpa.key.1.mgmt=OWE` with no `aaa.<n>.wpa`, or, as the firmware reads it, from a WLAN with no key management at all whose `wpa3.support=enabled` comes with `wpa3.transition=disabled` (an absent `wpa3.transition` counts as on and leaves the WLAN open). **Transition mode** arrives as two VAPs per radio with the same SSID (open + hidden OWE, linked by `owe_devname`). openUF writes them as one section with `owe_transition=1`, and OpenWrt's ucode generator (24.10+) builds both BSSes from it, naming the hidden one `<ssid>OWE`. Depends on openUF advertising `radio_caps2` bit `0x8`, which it does when `hostapd -vowe` passes |
 | Private Pre-Shared Keys | One `wifi-station` section per key (`openuf_<vap>_psk<k>`: `iface` = the VAP's section, `mac` = `00:00:00:00:00:00`, `key`, `vid` unless the key's network is VLAN 1) and one `wifi-vlan` per VLAN (`openuf_<vap>_vlan<vid>`: `name`/`vid` = the VLAN id, `network` = `openuf_vlan<vid>`), plus `dynamic_vlan=1` on the VAP, from `aaa.<n>.wpa.psk_file.<k>.psk`/`.vlanid`. OpenWrt turns them into hostapd's `wpa_psk_file` and `vlan_file`; the client's netdev is `<vap ifname>-<vid>`. The WLAN's own `wpa.psk` (a random passphrase the controller generates) stays the section's `key`. Needs a hostapd with VLAN support (the full `wpad-*` builds have it) and a `lan_cpueth` to build the VLANs on. `psk_radius=2` (keys from RADIUS only) skips the WLAN. The controller's `sae_psk` list (`sae.psk.<n>.psk/.mac/.vlan/.id`) feeds the same sections: with a `mac` the `wifi-station` carries that MAC instead of `00:00:00:00:00:00`; the `ff:ff:ff:ff:ff:ff` entry is the WLAN's own key and is skipped; a key also sent as `psk_file` is created once |
 | WPA-Enterprise (802.1X / RADIUS) | `encryption=wpa2+ccmp` / `wpa3` / `wpa3-mixed` / `wpa3-192`, chosen from the EAP AKM plus `wpa3.support`/`wpa3.transition`/`wpa3.enhanced_192` — the generator turns those into `auth_type` `eap`/`eap2`/`eap-eap2`/`eap192`. (`encryption=eap` looks right and is not: `auth_type` comes out `eap` but no `wpa` wildcard matches, so the BSS gets `wpa=0`.) Servers from `aaa.<n>.radius.auth.<k>.{ip,port,secret}` → `auth_server_addr` (list) / `auth_server_port` / `auth_server_shared_secret`, the `acct` twin → `acct_server_*`, `interim_update.{status,interval}` → `radius_acct_interim_interval`, `nas_identifier` → `nas_identifier`, `dynamic_vlan` → `dynamic_vlan`. No passphrase is ever written: the controller still sends a dummy `aaa.<n>.wpa.psk` on an EAP WLAN, and `wireless.<n>.security` reads `none` on the same push — neither is the discriminator. `ieee8021x`, `eapol_version` and the EAP key-mgmt list are the generator's own, so openUF writes none of them. `psk_radius=2` (PSK-from-RADIUS) is still skipped — that is a different feature |
-| RADIUS MAC authentication / Dynamic Authorization | `aaa.<n>.radius.macacl.status=enabled` → a raw `macaddr_acl=2` line, plus the same `radius.auth.<k>.*` servers as above — written as raw `auth_server_addr`/`auth_server_port`/`auth_server_shared_secret` lines on an open, PSK or SAE WLAN, where the generator never emits the UCI options. `aaa.<n>.radius.das.{client,secret}` → one `radius_das_client=<ip> <secret>`, `das.port` → `radius_das_port` (the controller uses 3800 + the WLAN index). Declined: `macacl.format`, `macacl.emptypassword` (UniFi hostapd patches, absent from OpenWrt's binary) and the whole `radius.dad.*` shape (it relays through the AP's own daemon from `127.0.0.1`). A WLAN that needs MAC authentication and cannot have it is skipped, not provisioned without it |
+| RADIUS MAC authentication / Dynamic Authorization | `aaa.<n>.radius.macacl.status=enabled` → a raw `macaddr_acl=2` line, plus the same `radius.auth.<k>.*` servers as above — written as raw `auth_server_addr`/`auth_server_port`/`auth_server_shared_secret` lines on an open, PSK or SAE WLAN, where the generator never emits the UCI options. `aaa.<n>.radius.das.*` and `radius.dad.*` → `radius_das_client=127.0.0.1 <secret>` and `radius_das_port` (3800 + the WLAN index) behind openUF's DAS dispatcher on `aaa.radius.dad.port`; without the dispatcher keys, `radius_das_client=<das.client> <das.secret>`. Declined: `macacl.format`, `macacl.emptypassword` (UniFi hostapd patches, absent from OpenWrt's binary). A WLAN that needs MAC authentication and cannot have it is skipped, not provisioned without it |
 | MAC-based VLANs ("Virtual Network Override") | `aaa.<n>.accept_mac.<k>.{mac,vlanid}` → one `<mac> <vlanid>` line of a hostapd **accept-MAC list**, plus a `wifi-vlan` section per VLAN (`openuf_<vap>_vlan<vid>`, shared with the private-pre-shared-key path) and `dynamic_vlan=1` on the VAP so OpenWrt emits `vlan_no_bridge`. The list file is openUF's own, `/etc/openuf/macvlan-<wifi-iface section>`, rebuilt on every push and removed when the WLAN has no overrides. How it reaches hostapd depends on the WLAN's MAC Address Filter: with **no filter** a raw `accept_mac_file=` line (no `macaddr_acl`, so hostapd's default still admits unlisted clients); with **`macfilter=allow`** the schema's `macfile` option, which OpenWrt appends to the accept file it writes itself — openUF then drops those addresses from `maclist` so each appears once, and skips any override the allow list does not already permit; with **`macfilter=deny`** the raw line again, minus any address on the deny list (the accept list is checked first and would otherwise let it in). `accept_mac.status` is **not** read: the controller emits it exactly when there is at least one entry, so the entries are the whole signal. Needs `fw_caps 0x80000000` (claimed) plus a site-wide quorum — see README — and a `lan_cpueth` to build the VLANs on |
 | Hotspot 2.0 / Passpoint | From the WLAN's embedded `hotspot2` object, pushed as `aaa.<n>.hs20.*`. Scalars become real wifi-iface options: `iw_enabled=1` (the generator's `iface_interworking()` gate, which emits `interworking=1`), `hs20=1`, `access_network_type`, `internet`/`asra`/`uesa` as 1/0, `venue_group`, `venue_type`, `disable_dgaf`, `hs20_deauth_req_timeout`, and `metrics.*` joined into one `hs20_wan_metrics` value (`<WAN info in hex>:<dl speed>:<ul speed>:<dl load>:<ul load>:<measurement>`). Every **cumulative** list is written as a raw `hostapd_bss_options` line instead: `ipaddr_type_availability`, `domain_name`, `venue_name=<lang>:<name>`, `venue_url=<i>:<url>`, `nai_realm=<encoding>,<realm>,<eap>[<id>:<val>]…`, `roaming_consortium=<oi>`, `anqp_3gpp_cell_net=<mcc>,<mnc>;…` (one line, semicolon-separated), `hs20_oper_friendly_name=<lang>:<text>`, `hs20_conn_capab=<proto>:<port>:<status>`. Needs `fw_caps` `0x800000` **and** `fw2_caps` `0x80000`; see the narrowings below |
 | PMF (802.11w) | `ieee80211w` (0 disabled / 1 optional / 2 required) |
@@ -634,10 +634,9 @@ controller sends.
   expressed. openUF takes the port and secret from the **first** server, puts
   every later server that agrees into the list, and drops the rest with a log
   line naming the index (never the secret). Same for accounting. **A RadSec/TLS
-  server is dropped too**, with a log line: the controller sends only the
-  *filenames* of certificates it transfers by another channel, so the server
-  cannot be completed, and treating it as plain RADIUS would put the shared
-  secret on the wire in the clear. A WLAN whose every auth server is dropped is
+  server is dropped too**, with a log line: OpenWrt's hostapd speaks no RADIUS
+  over TLS, and treating the server as plain RADIUS would put the shared secret
+  on the wire in the clear. A WLAN whose every auth server is dropped is
   skipped loudly rather than brought up as a BSS nobody can join.
 - **A RADIUS-assigned VLAN only works for VLANs this AP already has.** openUF
   passes the profile's mode through as `dynamic_vlan` (1 optional / 2 required)
@@ -660,7 +659,7 @@ WPA-PSK WLAN just as readily, with no capability gate.
 | Controller setting | Wire keys | UCI / hostapd |
 |---|---|---|
 | WLAN → Security → **MAC Authentication** | `aaa.<n>.radius.macacl.status` plus the full `aaa.<n>.radius.auth.<k>.*` block | `macaddr_acl=2`, and the auth servers as raw lines on a non-EAP WLAN |
-| RADIUS profile → **RADIUS DAS** (needs accounting on) | `aaa.<n>.radius.das.{status,port,client,secret}` | `radius_das_port`, `radius_das_client=<ip> <secret>`, one UDP port per WLAN (3800 + its index) |
+| RADIUS profile → **RADIUS DAS** (needs accounting on) | `aaa.radius.dad.{status,port}`, `aaa.<n>.radius.das.*`, `aaa.<n>.radius.dad.client.<k>.*` | openUF's dispatcher on UDP 3799, in front of each WLAN's hostapd (`radius_das_client=127.0.0.1 <secret>`, `radius_das_port` 3800 + its index) |
 
 - **It fails closed.** A WLAN that asks for MAC authentication and cannot have
   it is **not provisioned**: the log says `skipping WLAN "<ssid>" -- it requires
@@ -673,15 +672,21 @@ WPA-PSK WLAN just as readily, with no capability gate.
   User-Name and User-Password. **A RADIUS server configured for another format
   will reject the client** — set the profile's MAC format to colon-separated
   lower case, or add that form to the server's user list.
-- **Dynamic Authorization needs `fw_caps` `0x100000`**, which openUF claims, and
-  hostapd itself is the listener.
+- **Send CoA / Disconnect to the AP's address, UDP 3799**, as UniFi firmware
+  takes it. Every accounting server of the profile may send, each with its own
+  secret. The request must carry the WLAN's **NAS-Identifier**: the profile's
+  own, or with the "BSSID" type the BSSID as 12 lower-case hex digits, which is
+  what hostapd sends in its accounting. A request without one, from another
+  address, or with the wrong secret is dropped and logged (`das: ...`, once a
+  minute per kind). hostapd's own port (3800 + the index) now answers only the
+  dispatcher, so a server that was pointed there must move to 3799.
 - **A RADIUS-assigned VLAN is not honoured on a MAC-authenticated WLAN.** The
   profile's `dynamic_vlan` is written only on an Enterprise WLAN; on any other,
   `2` (required) would make hostapd reject every client of a WLAN that worked a
   moment earlier, since openUF writes no VLAN map for RADIUS-assigned VLANs.
 
-Why the servers go in raw, why `das.*` is used and `dad.*` declined, and what
-the firmware does with each key: see
+Why the servers go in raw, how the dispatcher picks a WLAN, and what the
+firmware does with each key: see
 [the wire reference](docs/WIRE-REFERENCE.md#radius-mac-authentication-and-dynamic-authorization).
 
 ### MAC-based VLANs ("Virtual Network Override")
@@ -735,8 +740,8 @@ the WPA-Enterprise section above applies first.
   openUF claims `fw_caps` `0x800000` *and* `fw2_caps` `0x80000` (RadSec), which
   it does when the local hostapd has the interworking options and `CONFIG_HS20`,
   although it implements no RadSec. The trade, stated rather than hidden: the
-  claim makes a RadSec RADIUS server arrive with its certificate *filenames*,
-  which is the only way openUF can tell it from a plaintext one — and it then
+  claim makes a RadSec RADIUS server arrive with `tls=enabled` and its
+  certificate *filenames*, the only way openUF can tell it from a plaintext one — and it then
   drops that server with a log instead of sending the shared secret in the
   clear. Without the claim it was indistinguishable.
 - **Lists are raw hostapd lines, not UCI lists**, because OpenWrt joins a list
@@ -1995,7 +2000,7 @@ grep -o '"mac":"[^"]*"' /etc/openuf/state.json # openUF's identity
 | The Passpoint WLAN's BSS does not come up at all after a profile change | A malformed value in a hostapd config is a **parse error, and hostapd then refuses the whole BSS**, not just the line. `logread | grep -i "Line \|Invalid"` right after a provision names the offending line. If it is one openUF wrote, report it: every mapped line is validated against a real hostapd, so a rejected one is a bug, not a setting |
 | A WLAN with MAC Authentication on never appears | It is skipped on purpose when openUF cannot set the ACL up. `logread | grep "requires RADIUS MAC authentication"` gives the reason: no usable RADIUS server in the profile, or a `wpad-basic-*` with no RADIUS client (`grep -c auth_server_addr /usr/sbin/hostapd`). Provisioning it without the ACL would leave the WLAN open to everyone |
 | Every client is rejected on a MAC-authenticated WLAN | The RADIUS server is being asked in a format it does not know. OpenWrt's hostapd always sends the MAC lower-case colon-separated as both User-Name and User-Password; the controller's `radius.macacl.format` (and `emptypassword`) only reach UniFi's own patched hostapd and are ignored here. Match the server's user list to `00:00:5e:00:53:01` (lower case, colon-separated), or set the profile's MAC format to colon-separated lower case |
-| CoA/Disconnect from the RADIUS server does nothing | Check `grep radius_das /var/run/hostapd-phy*.conf`: the line must read `radius_das_client=<server ip> <secret>` with a `radius_das_port`. If both are missing, the WLAN's profile has no accounting server or "RADIUS DAS" is off — the controller sends the keys only then. If the server sends from a different address than its accounting address, hostapd drops the request: the controller fills the DAS client from the **first accounting server**, and hostapd accepts only that one |
+| CoA/Disconnect from the RADIUS server does nothing | `logread \| grep das:` must show `listening on UDP 3799 for N WLAN(s)`; without it the WLAN's profile has no accounting server or "RADIUS DAS" is off (the controller sends the keys only then), or lua-openssl is missing (`no MD5`). A `das:` drop line names the reason: no NAS-Identifier in the request, no WLAN with that NAS-Identifier taking the sender with that secret, or not a Disconnect/CoA-Request. The sender must be one of the profile's accounting servers. `grep radius_das /var/run/hostapd-phy*.conf` should read `radius_das_client=127.0.0.1 ...` |
 | EAP clients authenticate but are then refused | The RADIUS profile has "RADIUS assigned VLAN: required" (`dynamic_vlan=2` in `hostapd-phy*.conf`) and the server returned a VLAN this AP has no network for — `cat /var/run/hostapd-<ifname>.vlan` lists the only ones it can honour. Set the mode to optional, or put the WLAN on a network that already carries those VLANs |
 | A client's Virtual Network Override does nothing | Every AP and switch in the site must claim `fw_caps 0x80000000`, beside a ubios gateway — one device without it disables the feature site-wide, so a non-openUF AP on an old firmware is enough. Check the controller's own view: `curl -sk -b … /api/s/default/stat/device` and test each `fw_caps` for the sign bit. If the gate passes, the keys arrive as `aaa.<n>.accept_mac.*`; `grep accept_mac` the `debug_dump_file` capture to see whether the controller sent them at all |
 | The override arrives but the client stays on the SSID's network | Read the accept list hostapd actually loaded: `cat /etc/openuf/macvlan-openuf_*` (openUF's own file) and `cat /var/run/hostapd-<ifname>.maclist` (the one OpenWrt writes when the WLAN also has a MAC Address Filter). An address openUF refused is logged with the reason — a VLAN it could not build (no `lan_cpueth`), an allow list that does not permit it, a deny list that names it, or RADIUS MAC authentication on the WLAN, which refuses the whole feature |

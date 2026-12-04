@@ -897,12 +897,12 @@ of treating a block's absence as the discriminator.)
 |---|---|
 | `radius.auth.<k>.{ip,port,secret}` | Authentication servers, 1-based, in the RADIUS profile's order. Port defaults to 1812. |
 | `radius.acct.<k>.{ip,port,secret}` | Accounting servers, same shape. Port defaults to 1813. Present only with `accounting_enabled`. |
-| `radius.{auth,acct}.<k>.{ca_cert,client_cert,private_key,private_key_passwd}` | RadSec. There is **no `.tls` key**. The emitter writes only certificate *filenames*, for files transferred by another channel, and only when the device claims `fw2_caps` `0x80000`; their presence is therefore the entire discriminator between a RadSec server and a plaintext one. openUF drops such a server with a log rather than sending its shared secret in the clear. |
+| `radius.{auth,acct}.<k>.{tls,ca_cert,client_cert,private_key,private_key_passwd}` | RadSec: `tls=enabled` plus certificate *filenames*, for files transferred by another channel, written only when the device claims `fw2_caps` `0x80000` and the profile has certificates. UAP 6.8.2 turns `tls` into `auth_server_type=TLS`; OpenWrt's hostapd has no RADIUS over TLS. openUF drops a server carrying `tls=enabled` or any certificate key, with a log, rather than send its shared secret in the clear. |
 | `interim_update.status` / `.interval` | Interim accounting updates; interval in seconds (default 3600). |
 | `dynamic_vlan` | `0`/`1`/`2` from the profile's "RADIUS assigned VLAN" mode (off / optional / required). |
 | `nas_identifier` | The profile's NAS id, when set. |
-| `radius.das.{status,port,client,secret}` | **RADIUS Dynamic Authorization** (CoA / Disconnect), gated on `fw_caps` `0x100000` AND (`radius_das_enabled` OR `hotspot2conf_enabled`) AND the profile's `accounting_enabled`. The client address and secret are the **first accounting server's**, written once, and the port is `3800 + the WLAN's section index`. See [below](#radius-mac-authentication-and-dynamic-authorization). |
-| `radius.dad.*` (`aaa.radius.dad.{status,port}` + `aaa.<n>.radius.dad.client.<k>.{cidr,secret}`) | The second DAS shape, **declined**: the firmware turns it into `radius_das_client=127.0.0.1`, accepting the request from its own daemon, which relays it after checking the CIDR. hostapd pointed at localhost would answer nobody, and `das.*` carries the same information. |
+| `radius.das.{status,port,client,secret}` | **RADIUS Dynamic Authorization** (CoA / Disconnect), gated on `fw_caps` `0x100000` AND (`radius_das_enabled` OR `hotspot2conf_enabled`) AND the profile's `accounting_enabled`. `port` is hostapd's own listener, `3800 + the WLAN's section index`. `client`/`secret` are the **first accounting server's**, written once, and become hostapd's client only while the dispatcher is off. See [below](#radius-mac-authentication-and-dynamic-authorization). |
+| `aaa.radius.dad.{status,port}`, `radius.dad.status`, `radius.dad.client.<k>.{cidr,secret}` | The **DAS dispatcher**, sent with `das.*` whenever it is: once AP-wide (`port=3799`), then per WLAN one client per accounting server, as `<ip>/32` with that server's secret. With both `status` keys on, hostapd's client becomes `127.0.0.1` and the dispatcher takes the requests. See [below](#the-das-dispatcher). |
 | `radius.macacl.{status,format,emptypassword}` | RADIUS **MAC authentication**, a separate control from the MAC Address Filter — and from WPA-Enterprise: `glUEhxTYZtqmhf.is("radius_mac_auth_enabled")` has **no capability bit and no security-type condition**, so it arrives on an open or PSK WLAN as readily as an EAP one, with the whole `radius.auth.<k>.*` block beside it. `status` becomes hostapd's `macaddr_acl=2`. `format` (a printf string, enum `none\|hyphen\|colon` × `lower\|upper`) and `emptypassword` are **declined, no consumer**: `macaddr_format=` and `mac_acl_empty_passwd=` are options of UniFi's *patched* hostapd and neither string occurs in OpenWrt's binary on either board, which always sends lower-case colon-separated. |
 | `filter_id` | RADIUS `Filter-Id` handling, behind `fw_caps` `0x20000000` (unclaimed). Never captured — it needs a RADIUS profile variant that has not been built. |
 
@@ -1016,6 +1016,30 @@ refuses the whole config, so the BSS would not come up anyway.
 `aaa.<n>.dynamic_vlan` on a non-EAP WLAN is **declined**: `2` (required) with no `vlan_file`
 makes hostapd reject every station, and openUF writes no `wifi-vlan` sections for
 RADIUS-assigned VLANs.
+
+#### The DAS dispatcher
+
+Firmware-confirmed for U7LR 6.8.2 (`ubntbox` writes `/etc/radius-da-dispatcher.cfg`, and
+`mcad` runs as `radius-da-dispatcher`); openUF's `das.lua` does the same in the inform daemon.
+
+- **hostapd** gets `radius_das_client=127.0.0.1 <secret>`, the secret being the first valid
+  `dad.client`'s, else `das.secret`, and keeps `radius_das_port=<das.port>`. It no longer takes
+  requests from the network on that port.
+- **The dispatcher** listens on UDP `aaa.radius.dad.port` and drops a request that does not
+  parse, has no NAS-Identifier, or did not come over IPv4. It walks the WLANs whose
+  NAS-Identifier is the request's, and in each the clients whose CIDR holds the sender, until
+  one's secret verifies the Request Authenticator and any Message-Authenticator. Finding none,
+  it drops the request.
+- **A WLAN's NAS-Identifier** is the pushed `nas_identifier`, else `$bssid`. Both the firmware's
+  hostapd and OpenWrt's `hostapd.uc` expand that to the BSSID as 12 lower-case hex digits
+  (`%02x%02x%02x%02x%02x%02x`). The controller sends no `nas_identifier` for the profile's
+  "BSSID" type.
+- **The relay** re-signs the request with hostapd's secret when the two differ, sends it to
+  `127.0.0.1:<das.port>` from a fresh socket, and waits 5 s. It re-signs hostapd's answer with
+  the client's secret, against the original Request Authenticator, and sends it to the sender.
+- **openUF's narrowings:** it matches a NAS-Identifier exactly, where the firmware compares
+  only the request's length of it, so a shorter one matches a prefix. It relays only
+  Disconnect-Request and CoA-Request. At most 16 requests wait on hostapd at once.
 
 ### `aaa.<n>.accept_mac.*` — MAC-based VLANs
 
@@ -2150,8 +2174,8 @@ roam on a WPA3-only WLAN.
 
 **The RadSec trade, stated as plainly as the win.** `fw2_caps` `0x80000` is claimed for a
 feature openUF does not have, because Passpoint is unreachable without it. What the claim
-changes on the wire is that a RadSec RADIUS server now arrives with its certificate
-*filenames*, which is the only thing distinguishing it from a plaintext server, and openUF
+changes on the wire is that a RadSec RADIUS server now arrives with `tls=enabled` and its
+certificate *filenames*, the only things distinguishing it from a plaintext server, and openUF
 drops such a server with a log instead of sending the shared secret in the clear. Before the
 claim it was indistinguishable, so the claim is the safer side of the trade — but openUF
 speaks no RADIUS-over-TLS, and a site that depends on RadSec will see its server dropped, not

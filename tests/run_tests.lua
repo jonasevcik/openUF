@@ -168,6 +168,7 @@ local test_files = {
 	"tests/test_loadbalance.lua",
 	"tests/test_wlansched.lua",
 	"tests/test_stun.lua",
+	"tests/test_das.lua",
 	"tests/test_inform_json.lua",
 	"tests/test_led.lua",
 	"tests/test_airtime.lua",
