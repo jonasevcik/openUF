@@ -248,13 +248,18 @@ return {
 	{
 		name = "lldp: ensure_interfaces writes and reloads only when the list differs",
 		fn = function()
+			-- have: the interface option; cid: cid_interface (already right
+			-- unless a test says otherwise).
 			local function run(have, opts)
 				opts = opts or {}
+				local cid = opts.cid == nil and "wan" or opts.cid
+				if cid == false then cid = nil end
 				local writes, commits, execs = {}, 0, {}
 				lldp._uci = {cursor = function() return {
 					get = function(_, conf, sec, opt)
 						if opts.no_section then return nil end
 						if opt == nil then return "lldpd" end
+						if opt == "cid_interface" then return cid end
 						return have
 					end,
 					set = function(_, conf, sec, opt, v) writes[#writes + 1] = {conf, sec, opt, v} end,
@@ -267,7 +272,7 @@ return {
 				lldp._exec = function(cmd) execs[#execs + 1] = cmd return 0 end
 				local orig_err = io.stderr
 				io.stderr = {write = function() end}
-				local changed = lldp.ensure_interfaces({net = {lan_cpueth = "wan",
+				local changed = lldp.ensure_interfaces(opts.cfg or {net = {lan_cpueth = "wan",
 					ports = {{idx = 1, ifname = "wan"}, {idx = 2, ifname = "lan2"}}}})
 				io.stderr = orig_err
 				lldp._uci, lldp._exec = nil, os.execute
@@ -302,6 +307,32 @@ return {
 			changed, writes, commits, execs = run("br-lan", {refuse = true})
 			assert_false(changed, "a refused commit is no change")
 			assert_eq(#execs, 0, "and lldpd is not reloaded onto a setting that was not saved")
+
+			-- The chassis id: from the identity netdev, lan_cpueth.
+			for _, c in ipairs({false, "eth0", {"wan", "eth0"}}) do
+				changed, writes, commits, execs = run("wan lan2", {cid = c})
+				assert_true(changed, "cid_interface " .. tostring(c) .. " is set")
+				assert_eq(#writes, 1, "one write")
+				assert_eq(writes[1][3], "cid_interface", "the cid_interface option")
+				assert_eq(writes[1][4], "wan", "to the identity netdev")
+				assert_eq(commits .. #execs, "11", "committed and reloaded (lldpd restarts on it)")
+			end
+			changed, writes, commits, execs = run("br-lan", {cid = "eth0"})
+			assert_eq(#writes .. commits .. #execs, "211", "both options, one commit, one reload")
+			changed, writes, commits, execs = run("wan lan2", {cid = {"wan"}})
+			assert_false(changed, "a one-entry list naming it is the same setting")
+			-- swconfig (C5 shape): listens and identifies on the CPU netdev.
+			changed, writes = run("eth1", {cid = false, cfg = {net = {lan_cpueth = "eth1",
+				ports = {{idx = 1, swport = 1}}}}})
+			assert_eq(#writes .. writes[1][3] .. writes[1][4], "1cid_interfaceeth1", "C5: eth1")
+			-- The identity netdev, not just the first port lldpd listens on.
+			changed, writes = run("lan2 wan", {cid = false, cfg = {net = {lan_cpueth = "wan",
+				ports = {{idx = 1, ifname = "lan2"}, {idx = 2, ifname = "wan"}}}}})
+			assert_eq(writes[1][4], "wan", "wan, though lan2 comes first")
+			-- A name that is not a netdev name never reaches lldpd's command line.
+			changed, writes = run("eth0", {cid = false, cfg = {net = {lan_cpueth = "-x",
+				ports = {{idx = 1, ifname = "eth0"}}}}})
+			assert_false(changed, "no usable identity netdev: cid_interface left alone")
 		end
 	},
 }

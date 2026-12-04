@@ -1897,6 +1897,8 @@ logs `lldp: lldpd listens on …`. A list you set by hand is replaced at the nex
 Check LLDP status:
 ```sh
 uci get lldpd.config.interface   # the ports openUF set
+uci get lldpd.config.cid_interface   # lan_cpueth
+lldpcli show chassis             # ChassisID: the adopted MAC
 lldpctl                          # show neighbours
 lldpctl -f json0                 # what openUF reads
 ```
@@ -1914,44 +1916,29 @@ neighbour on a port that had none. Only an answer from `lldpd` is cached: when
 `lldpd` isn't running yet, `lldpctl` prints nothing, so a device that starts
 before `lldpd` picks its neighbours up on the very next heartbeat.
 
-### Point lldpd's chassis ID at the same interface as `lan_cpueth`
+### lldpd's chassis ID is `lan_cpueth`
 
-```sh
-uci set lldpd.config.cid_interface='lan'
-uci commit lldpd && /etc/init.d/lldpd restart
-```
+**openUF also sets `lldpd.config.cid_interface` to `lan_cpueth`** in the same pass, so lldpd
+advertises the MAC the controller adopted the device under, and logs `lldp: lldpd takes its
+chassis id from …`. A different value set by hand is replaced at the next start. lldpd
+restarts once when it changes (`-C` is a command-line flag).
 
-**Without this the controller cannot place the AP on its topology map**, and shows
-some unrelated device (here the ISP's uplink) as the AP's Parent Device.
+**Without it the controller cannot place the AP on its topology map**, and shows some
+unrelated device (here the ISP's uplink) as the AP's Parent Device. `lldpd`, left to itself,
+picks its chassis ID from whichever interface it likes — in practice `eth0` — so the upstream
+gateway learns the AP under a MAC no adopted device carries, and silently declines to join the
+two:
 
-The reason is that two different MACs are involved. openUF identifies the device
-by the MAC of `dev.conf.net.lan_cpueth`, and that is the MAC the controller
-adopts it under. `lldpd`, left to itself, picks its chassis ID from whichever
-interface it likes — in practice the lowest-numbered one, i.e. `eth0`. The
-upstream gateway therefore learns the AP as a neighbour under a chassis ID that
-does not match any adopted device, and silently declines to join the two.
+| Board | `eth0` | `lan_cpueth` | Default chassis ID |
+|---|---|---|---|
+| TL-WDR3500 v1 | LAN trunk | `eth0` | matches identity by accident |
+| Archer C5 v1 | unused WAN socket | `eth1` | **`eth0`, wrong** |
+| Mi Router AX3000T | DSA conduit | `wan` | **`eth0`, wrong** |
 
-Whether that bites is pure luck of the board's port naming:
-
-| Board | `eth0` | `lan_cpueth` | Default chassis ID | Topology |
-|---|---|---|---|---|
-| TL-WDR3500 v1 | LAN trunk | `eth0` | matches identity | resolves by accident |
-| Archer C5 v1 | unused WAN socket | `eth1` | **`eth0`, wrong** | Parent Device wrong |
-| Mi Router AX3000T | DSA conduit | `wan` | **`eth0`, wrong** | Parent Device wrong |
-
-Setting `cid_interface` to the LAN network makes the chassis ID the same MAC
-openUF reports, and the controller resolves the uplink immediately — confirmed
-live: an Archer C5 went from no `uplink_mac` at all to
-`Cloud Gateway Ultra, port 4` on the next LLDP advertisement.
-
-On a **DSA** board name the socket, not the network: `br-lan` covers every
-socket and carries `eth0`'s MAC, so `cid_interface='lan'` reproduces the very
-mismatch it is meant to fix. Use the one `lan_cpueth` names —
-
-```sh
-uci set lldpd.config.cid_interface='wan'   # the AX3000T's uplink socket
-uci commit lldpd && /etc/init.d/lldpd restart
-```
+With the chassis ID right, the controller resolves the uplink on the next LLDP advertisement:
+an Archer C5 went from no `uplink_mac` at all to `Cloud Gateway Ultra, port 4`. openUF names
+the port, not the network: on DSA `br-lan` carries `eth0`'s MAC, so `cid_interface='lan'`
+reproduces the mismatch.
 
 **openUF closes the other half of this itself.** The same two-MAC split has a second
 symptom that LLDP does not cover: openUF reports its IP from the *bridge* `lan_cpueth` is

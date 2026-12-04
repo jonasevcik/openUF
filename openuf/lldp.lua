@@ -161,14 +161,23 @@ local function as_set(v)
 	return set, n
 end
 
--- Point lldpd at the board's ports (wanted_interfaces), once at daemon start.
--- Read-and-compare: a device already listening there writes nothing and
--- reloads nothing; lldpd not installed (no lldpd.config) is left alone. lldpd's
--- reload re-applies its interface pattern without a restart. True when it
--- changed the setting.
+-- Point lldpd at the board's ports (wanted_interfaces), once at daemon start,
+-- and take its chassis id from the identity netdev (net.lan_cpueth, whose MAC
+-- the controller adopted). Without cid_interface lldpd advertises the MAC of
+-- whichever port it finds first: on the Archer C5 that is eth0, not the
+-- adopted eth1, so a neighbour learns a MAC no device record carries. A UniFi
+-- AP has one MAC on every interface and cannot show that.
+--
+-- Read-and-compare: a device already set up so writes nothing and reloads
+-- nothing; lldpd not installed (no lldpd.config) is left alone. lldpd's reload
+-- re-applies its interface pattern without a restart, and restarts it when
+-- cid_interface changed (that option is in the init script's restart hash,
+-- since -C is a command-line flag). True when it changed a setting.
 function M.ensure_interfaces(cfg)
 	local want = M.wanted_interfaces(cfg)
-	if #want == 0 then return false end
+	local cid = cfg and cfg.net and cfg.net.lan_cpueth
+	if not util.valid_ifname(cid) then cid = nil end
+	if #want == 0 and not cid then return false end
 	local u = M._uci
 	if not u then
 		local ok, mod = pcall(require, "uci")
@@ -177,21 +186,35 @@ function M.ensure_interfaces(cfg)
 	end
 	local cursor = u.cursor()
 	if cursor:get("lldpd", "config") == nil then return false end
-	local have = cursor:get("lldpd", "config", "interface")
-	local have_set, have_n = as_set(have)
-	local same = have_n == #want
-	for _, n in ipairs(want) do same = same and have_set[n] == true end
-	if same then return false end
-	cursor:set("lldpd", "config", "interface", want)
+	local said = {}
+	if #want > 0 then
+		local have = cursor:get("lldpd", "config", "interface")
+		local have_set, have_n = as_set(have)
+		local same = have_n == #want
+		for _, n in ipairs(want) do same = same and have_set[n] == true end
+		if not same then
+			cursor:set("lldpd", "config", "interface", want)
+			said[#said + 1] = ("listens on %s (was %s)"):format(table.concat(want, " "),
+				type(have) == "table" and table.concat(have, " ") or tostring(have or "every port"))
+		end
+	end
+	if cid then
+		local have = cursor:get("lldpd", "config", "cid_interface")
+		local have_set, have_n = as_set(have)
+		if not (have_n == 1 and have_set[cid]) then
+			cursor:set("lldpd", "config", "cid_interface", cid)
+			said[#said + 1] = ("takes its chassis id from %s (was %s)"):format(cid,
+				type(have) == "table" and table.concat(have, " ") or tostring(have or "the first port"))
+		end
+	end
+	if #said == 0 then return false end
 	local ok, committed = pcall(cursor.commit, cursor, "lldpd")
 	if not ok or committed == false then
 		io.stderr:write("lldp: uci commit lldpd failed\n")
 		return false
 	end
 	M._exec("/etc/init.d/lldpd reload >/dev/null 2>&1")
-	io.stderr:write(("lldp: lldpd listens on %s (was %s)\n"):format(
-		table.concat(want, " "),
-		type(have) == "table" and table.concat(have, " ") or tostring(have or "every port")))
+	io.stderr:write("lldp: lldpd " .. table.concat(said, ", ") .. "\n")
 	return true
 end
 
