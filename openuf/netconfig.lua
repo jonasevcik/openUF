@@ -14,9 +14,14 @@
 ]]--
 
 local M = {}
+local util = package.loaded["openuf.util"]
+	or assert(loadfile("util.lua") or loadfile("openuf/util.lua"))()
 
 -- Injectable: shell command runner, for real `ip`/`udhcpc` invocations.
 M._exec = os.execute
+
+-- Injectable: file read, for the sysfs lookup of a port's bridge.
+M._read_file = util.read_file
 
 -- Overridable: where apply_dns() writes. On OpenWrt this is frequently a
 -- symlink into /tmp that netifd owns; writing through it is still the right
@@ -87,10 +92,6 @@ function M.apply_dns(servers)
 	return true
 end
 
--- Apply a static IPv4 address (+ optional gateway and DNS servers) to iface.
--- Replaces any existing address on iface -- callers are responsible for
--- deciding this is the right moment (e.g. a genuine controller push).
--- dns: optional array of nameserver IPs, applied via apply_dns().
 -- A cursor and the management interface's section, or nil when this device has
 -- no UCI binding, no `lan` interface, or a `lan` that is neither dhcp nor
 -- static (pppoe and friends are not ours to take over).
@@ -131,11 +132,29 @@ local function same_list(a, b)
 	return true
 end
 
--- Hand the changed interface to netifd. `network reload` re-reads
+-- The device the `ip` fallback acts on. lan_cpueth names a bridge PORT on most
+-- board maps (eth0, lan1, wan), and an address on a port is never answered:
+-- the bridge owns the traffic. A port gives way to its master, as a genuine AP
+-- puts the address on br0 itself. One sysfs read, no fork.
+local function l3dev(iface)
+	local m = util.master_of(iface, M._read_file)
+	return util.valid_ifname(m) and m or iface
+end
+
+-- Write what the caller staged and hand it to netifd: `network reload` re-reads
 -- /etc/config/network and restarts only what changed, which is what makes
 -- netifd stop its own DHCP client for a static lan, or start one for dhcp.
-local function reload_network()
+-- False when libuci refuses the commit (it answers false and a message, not a
+-- raise): the old lan still runs, and nothing is reloaded.
+local function commit_network(cursor)
+	local ok, committed, err = pcall(cursor.commit, cursor, "network")
+	if not ok or committed == false then
+		io.stderr:write(("netconfig: uci commit network failed: %s\n"):format(
+			tostring(ok and err or committed)))
+		return false
+	end
 	M._exec("/etc/init.d/network reload 2>/dev/null")
+	return true
 end
 
 -- What a genuine AP does with a static push (`ubntbox`'s apply script: kill the
@@ -147,11 +166,12 @@ end
 -- Read-and-compare first: a push that matches what is already in UCI (a
 -- reaffirmation, openUF's own startup re-apply, or an AP that was static before
 -- the controller ever spoke) writes nothing, commits nothing and reloads
--- nothing. Returns true when lan is static with these values afterwards,
--- false when the UCI path does not apply (caller falls back to `ip`).
+-- nothing. Returns true when lan is static with these values afterwards, false
+-- when the commit was refused, nil when the UCI path does not apply (the caller
+-- falls back to `ip`).
 local function apply_static_uci(ip, netmask, gateway, dns)
 	local cursor, sec = lan_cursor()
-	if not cursor then return false end
+	if not cursor then return nil end
 	local mask = (netmask and netmask ~= "") and netmask or "255.255.255.0"
 	local gw = (gateway and gateway ~= "" and gateway ~= "0.0.0.0") and gateway or nil
 	local want_dns = {}
@@ -171,13 +191,17 @@ local function apply_static_uci(ip, netmask, gateway, dns)
 	else cursor:delete("network", M.LAN_SECTION, "gateway") end
 	if #want_dns > 0 then cursor:set("network", M.LAN_SECTION, "dns", want_dns)
 	else cursor:delete("network", M.LAN_SECTION, "dns") end
-	cursor:commit("network")
-	reload_network()
-	return true
+	return commit_network(cursor)
 end
 
+-- Apply a static IPv4 address (+ optional gateway and DNS servers) to iface.
+-- Replaces any existing address on iface -- callers are responsible for
+-- deciding this is the right moment (e.g. a genuine controller push).
+-- dns: optional array of nameserver IPs, applied via apply_dns().
+-- True when the device runs the address afterwards, false when nothing was
+-- applied: inform.lua records the static mode only on true.
 function M.apply_static(iface, ip, netmask, gateway, dns)
-	if not iface or not ip or ip == "0.0.0.0" then return false end
+	if not util.valid_ifname(iface) or not ip or ip == "0.0.0.0" then return false end
 	-- Same rule as apply_dns, for the same reason: ip and gateway come off the
 	-- wire and go into a command line, and before adoption that wire is plain
 	-- HTTP under the well-known key. Refused whole rather than half-applied --
@@ -187,10 +211,15 @@ function M.apply_static(iface, ip, netmask, gateway, dns)
 	if gateway and gateway ~= "" and gateway ~= "0.0.0.0" and not is_ipv4(gateway) then
 		return false
 	end
-	if apply_static_uci(ip, netmask, gateway, dns) then return true end
+	local via_uci = apply_static_uci(ip, netmask, gateway, dns)
+	if via_uci ~= nil then return via_uci end
+	iface = l3dev(iface)
 	local prefix = M.netmask_to_prefix(netmask)
 	M._exec(string.format("ip addr flush dev %s 2>/dev/null", iface))
-	M._exec(string.format("ip addr add %s/%d dev %s 2>/dev/null", ip, prefix, iface))
+	if not util.exec_ok(M._exec(string.format("ip addr add %s/%d dev %s 2>/dev/null",
+			ip, prefix, iface))) then
+		return false
+	end
 	if gateway and gateway ~= "0.0.0.0" then
 		M._exec(string.format("ip route replace default via %s 2>/dev/null", gateway))
 	end
@@ -202,7 +231,7 @@ end
 -- Best-effort: real hardware's netifd handles this natively; here we shell
 -- out to udhcpc directly (present on both Alpine and OpenWrt).
 function M.apply_dhcp(iface)
-	if not iface then return false end
+	if not util.valid_ifname(iface) then return false end
 	local cursor, sec = lan_cursor()
 	if cursor then
 		-- The inverse of apply_static_uci: netifd starts its own DHCP client
@@ -213,11 +242,11 @@ function M.apply_dhcp(iface)
 			for _, opt in ipairs({"ipaddr", "netmask", "gateway", "dns"}) do
 				cursor:delete("network", M.LAN_SECTION, opt)
 			end
-			cursor:commit("network")
-			reload_network()
+			return commit_network(cursor)
 		end
 		return true
 	end
+	iface = l3dev(iface)
 	M._exec(string.format("ip addr flush dev %s 2>/dev/null", iface))
 	M._exec(string.format("udhcpc -i %s -n -q 2>/dev/null", iface))
 	return true

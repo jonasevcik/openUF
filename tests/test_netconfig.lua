@@ -2,6 +2,29 @@
 -- Run from project root: lua tests/run_tests.lua
 
 local netconfig = dofile("openuf/netconfig.lua")
+-- No test reads the host's own sysfs: every interface has no master unless a
+-- test says otherwise.
+netconfig._read_file = function() return nil end
+
+-- Runs fn(cmds) with eth0 a port of `master`; exec answers `rc` (default true).
+local function with_master(master, fn, rc)
+	local o_read, o_exec = netconfig._read_file, netconfig._exec
+	local cmds = {}
+	netconfig._read_file = function(path)
+		if path == "/sys/class/net/eth0/master/uevent" and master then
+			return "DEVTYPE=bridge\nINTERFACE=" .. master .. "\nIFINDEX=7\n"
+		end
+		return nil
+	end
+	netconfig._exec = function(c)
+		cmds[#cmds + 1] = c
+		if rc == nil then return true end
+		return rc
+	end
+	local ok, err = pcall(fn, cmds)
+	netconfig._read_file, netconfig._exec = o_read, o_exec
+	if not ok then error(err, 0) end
+end
 
 local function with_capture(fn)
 	local cmds = {}
@@ -15,7 +38,9 @@ local function with_capture(fn)
 end
 
 -- Minimal in-memory UCI cursor: one `network` package, sections by name.
-local function mock_uci(lan)
+-- refuse: commit answers false and a message, as libuci does for a write it
+-- cannot make (a full overlay, a read-only /etc/config).
+local function mock_uci(lan, refuse)
 	local secs = {}
 	if lan then
 		lan[".name"], lan[".type"] = "lan", "interface"
@@ -33,13 +58,17 @@ local function mock_uci(lan)
 		secs[section][opt] = val
 	end
 	function cursor:delete(config, section, opt) secs[section][opt] = nil end
-	function cursor:commit() commits = commits + 1 end
+	function cursor:commit()
+		if refuse then return false, "I/O error" end
+		commits = commits + 1
+		return true
+	end
 	return {mock = {cursor = function() return cursor end}, secs = secs,
 		commits = function() return commits end}
 end
 
-local function with_uci(lan, fn)
-	local m = mock_uci(lan)
+local function with_uci(lan, fn, refuse)
+	local m = mock_uci(lan, refuse)
 	local orig_uci, orig_exec = netconfig._uci, netconfig._exec
 	local cmds = {}
 	netconfig._uci = m.mock
@@ -305,6 +334,71 @@ return {
 				assert_eq(m.commits(), 0, "no commit")
 				assert_eq(#cmds, 0, "no command")
 			end)
+		end
+	},
+	{
+		name = "netconfig: ip fallback puts the address on the port's bridge, not the port",
+		fn = function()
+			-- An address on a bridge port is never answered: the bridge owns
+			-- the traffic. lan_cpueth names the port on most board maps.
+			with_master("br-lan", function(cmds)
+				assert_true(netconfig.apply_static("eth0", "192.0.2.10", "255.255.255.0", "192.0.2.1"),
+					"applied")
+				assert_eq(cmds[1], "ip addr flush dev br-lan 2>/dev/null", "flush the bridge")
+				assert_eq(cmds[2], "ip addr add 192.0.2.10/24 dev br-lan 2>/dev/null", "add on the bridge")
+			end)
+			with_master("br-lan", function(cmds)
+				assert_true(netconfig.apply_dhcp("eth0"), "dhcp")
+				assert_eq(cmds[1], "ip addr flush dev br-lan 2>/dev/null", "dhcp: flush the bridge")
+				assert_eq(cmds[2], "udhcpc -i br-lan -n -q 2>/dev/null", "dhcp: lease on the bridge")
+			end)
+			with_master(nil, function(cmds)
+				netconfig.apply_static("br-lan", "192.0.2.10", "255.255.255.0")
+				assert_eq(cmds[2], "ip addr add 192.0.2.10/24 dev br-lan 2>/dev/null",
+					"no master: the interface as named")
+			end)
+		end
+	},
+	{
+		name = "netconfig: a master or interface name that is not one never reaches a command",
+		fn = function()
+			with_master("br-lan;reboot", function(cmds)
+				netconfig.apply_static("eth0", "192.0.2.10", "255.255.255.0")
+				assert_eq(cmds[2], "ip addr add 192.0.2.10/24 dev eth0 2>/dev/null",
+					"a bad master name is ignored")
+			end)
+			with_master(nil, function(cmds)
+				assert_false(netconfig.apply_static("eth0;reboot", "192.0.2.10", "255.255.255.0"),
+					"static refused")
+				assert_false(netconfig.apply_dhcp("-eth0"), "dhcp refused")
+				assert_eq(#cmds, 0, "nothing ran")
+			end)
+		end
+	},
+	{
+		name = "netconfig: an address the kernel refuses is not applied",
+		fn = function()
+			with_master(nil, function(cmds)
+				assert_false(netconfig.apply_static("eth0", "192.0.2.10", "255.255.255.0", "192.0.2.1"),
+					"ip addr add failed")
+				assert_eq(#cmds, 2, "no route or resolver after a failed address")
+			end, 2)
+		end
+	},
+	{
+		name = "netconfig: a refused UCI commit is not applied and does not fall back to ip",
+		fn = function()
+			-- netifd still runs the old lan; an `ip addr` beside it would fight
+			-- netifd's DHCP client and vanish at the next reboot.
+			with_uci({proto = "dhcp"}, function(m, cmds)
+				assert_false(netconfig.apply_static("eth0", "192.0.2.50", "255.255.255.0", "192.0.2.1"),
+					"static not applied")
+				assert_eq(#cmds, 0, "no reload, no ip commands")
+			end, true)
+			with_uci({proto = "static", ipaddr = "192.0.2.50", netmask = "255.255.255.0"}, function(m, cmds)
+				assert_false(netconfig.apply_dhcp("eth0"), "dhcp not applied")
+				assert_eq(#cmds, 0, "no reload, no udhcpc")
+			end, true)
 		end
 	},
 }

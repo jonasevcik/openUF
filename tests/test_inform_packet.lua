@@ -7,6 +7,8 @@ dofile("openuf/lib/lib.lua")	-- needed by announce (loaded by inform)
 local crypto = dofile("openuf/crypto.lua")
 local state  = dofile("openuf/state.lua")
 local inform = dofile("openuf/inform.lua")
+-- netconfig's bridge-port lookup must not read the host's sysfs.
+inform._netconfig._read_file = function() return nil end
 local cjson  = require("cjson")
 
 -- Redirect state file to /tmp so handle_response tests don't need /etc/openuf
@@ -773,6 +775,40 @@ return {
 			assert_eq(st.ip_mode, "dhcp", "ip_mode recorded as dhcp")
 			assert_eq(st.static_ip, nil, "static_ip cleared on dhcp")
 			assert_contains(cmds[2], "udhcpc -i eth0", "udhcpc invoked on the right interface")
+		end
+	},
+	{
+		-- The record is what the startup reapply and the DHCP revert act on,
+		-- so it says what the device runs, not what was asked for.
+		name = "inform packet: a static push netconfig could not apply is not recorded",
+		fn = function()
+			local st = sample_state({ip = "172.19.0.2"})
+			local orig = inform._netconfig.apply_static
+			inform._netconfig.apply_static = function() return false end
+			local resp = '{"_type":"setparam","system_cfg":"netconf.1.ip=172.19.0.50\\n'
+				.. 'netconf.1.netmask=255.255.255.0\\nroute.1.gateway=172.19.0.1\\n"}'
+			inform.handle_response(resp, st, {net = {lan_cpueth = "eth0"}})
+			inform._netconfig.apply_static = orig
+			assert_nil(st.ip_mode, "no ip_mode")
+			assert_nil(st.static_ip, "no static_ip")
+			assert_eq(st.ip, "172.19.0.2", "the address in use stays reported")
+		end
+	},
+	{
+		name = "inform packet: a DHCP revert netconfig could not apply keeps the static record",
+		fn = function()
+			local st = sample_state({ip_mode = "static", static_ip = "172.19.0.50",
+				static_netmask = "255.255.255.0"})
+			local orig = inform._netconfig.apply_dhcp
+			local calls = 0
+			inform._netconfig.apply_dhcp = function() calls = calls + 1; return false end
+			local resp = '{"_type":"setparam","system_cfg":"netconf.1.ip=172.19.0.2\\n'
+				.. 'dhcpc.1.status=enabled\\ndhcpc.1.devname=br0\\n"}'
+			inform.handle_response(resp, st, {net = {lan_cpueth = "eth0"}})
+			inform._netconfig.apply_dhcp = orig
+			assert_eq(calls, 1, "the revert was tried")
+			assert_eq(st.ip_mode, "static", "still static: UCI still says so")
+			assert_eq(st.static_ip, "172.19.0.50", "and the address with it")
 		end
 	},
 	{
@@ -2025,14 +2061,13 @@ return {
 		end
 	},
 	{
-		name = "inform packet: handle_response records but does not apply a static IP without cfg.net",
+		name = "inform packet: handle_response neither applies nor records a static IP without cfg.net",
 		fn = function()
 			-- Same nil-safety convention as cfg.led -- absent per-model
-			-- interface config means nothing touches the host. The blob is
-			-- NOT fully ignored, though (the old test name overstated): the
-			-- static intent is still recorded in state so a later push/reload
-			-- knows the controller's assignment. Pin both halves: recorded
-			-- yes, applied no.
+			-- interface config means nothing touches the host. Nor is the
+			-- push recorded: the record says what the device runs, and a
+			-- static one nothing applied would leave a later DHCP revert
+			-- (which has no interface either) unable to clear it.
 			local st = sample_state()
 			local cmds = {}
 			local orig = inform._netconfig._exec
@@ -2041,8 +2076,8 @@ return {
 			local ok = pcall(inform.handle_response, resp, st, nil)
 			inform._netconfig._exec = orig
 			assert_true(ok, "no error without cfg")
-			assert_eq(st.ip_mode, "static", "static intent still recorded in state")
-			assert_eq(st.static_ip, "172.19.0.50", "static address recorded")
+			assert_nil(st.ip_mode, "no static mode recorded")
+			assert_nil(st.static_ip, "no static address recorded")
 			assert_eq(#cmds, 0, "no interface command issued without cfg.net")
 			assert_eq(st.ip, "192.168.1.100", "live st.ip untouched")
 		end

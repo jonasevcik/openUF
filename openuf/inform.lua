@@ -4567,24 +4567,41 @@ function M.handle_response(json_str, st, cfg)
 					-- grant a new lease (confirmed live: this validation
 					-- container's Docker bridge has none -- udhcpc timed out
 					-- and left the interface with no address at all).
+					--
+					-- The record follows what the device runs, not what was
+					-- pushed: a revert netconfig could not make (a refused
+					-- UCI commit) leaves lan static, so the record stays
+					-- static and the startup reapply keeps agreeing with UCI.
+					local reverted = true
 					if st.ip_mode == "static" then
-						M._netconfig.apply_dhcp(iface)
-						M._populate_net_info(st, cfg)  -- re-read the freshly-leased address
+						reverted = M._netconfig.apply_dhcp(iface)
+						if reverted then
+							M._populate_net_info(st, cfg)  -- re-read the freshly-leased address
+						end
 					end
-					st.ip_mode = "dhcp"
-					st.static_ip, st.static_netmask, st.static_gateway = nil, nil, nil
-					-- DNS is deliberately NOT touched here: the lease supplies
-					-- it, and rewriting resolv.conf on every steady-state "still
-					-- DHCP" push would fight the DHCP client for ownership --
-					-- the same hazard as the flush+re-lease guarded above.
-					st.static_dns = nil
-				else
+					if reverted then
+						st.ip_mode = "dhcp"
+						st.static_ip, st.static_netmask, st.static_gateway = nil, nil, nil
+						-- DNS is deliberately NOT touched here: the lease supplies
+						-- it, and rewriting resolv.conf on every steady-state "still
+						-- DHCP" push would fight the DHCP client for ownership --
+						-- the same hazard as the flush+re-lease guarded above.
+						st.static_dns = nil
+					else
+						io.stderr:write(("inform: IP Settings push (DHCP) not applied on %s, "
+							.. "staying static\n"):format(tostring(iface)))
+					end
+				elseif M._netconfig.apply_static(iface, ip, netmask, gateway, dns) then
+					-- Recorded only once applied, for the same reason: a
+					-- record of an address the device never took would have
+					-- the startup reapply and the DHCP revert act on it.
 					st.ip_mode = "static"
 					st.static_ip, st.static_netmask, st.static_gateway = ip, netmask, gateway
 					st.static_dns = (#dns > 0) and dns or nil
-					if M._netconfig.apply_static(iface, ip, netmask, gateway, dns) then
-						st.ip = ip  -- known directly, no need to re-read the interface
-					end
+					st.ip = ip  -- known directly, no need to re-read the interface
+				else
+					io.stderr:write(("inform: IP Settings push (static %s) not applied on %s\n")
+						:format(ip, tostring(iface)))
 				end
 				-- Persisted HERE, not at the end of handle_response.
 				--
