@@ -7947,12 +7947,13 @@ return {
 		end
 	},
 	{
-		name = "inform packet: a portal push enforces it; portal off tears it down",
+		name = "inform packet: guest rules are enforced portal or not; the answer runs only with the portal",
 		fn = function()
 			local real = inform._guestportal
 			local calls = {reconcile = {}, listen = 0, closed = 0}
 			inform._guestportal = {
 				parse = real.parse, is_guest_rule = real.is_guest_rule, PORT = real.PORT,
+				SPEC_VERSION = real.SPEC_VERSION,
 				garden_ips = real.garden_ips, resolve_garden = real.resolve_garden,
 				bridge_mac = function(ifname) return ifname == "phy0-ap1" and "02:00:00:00:00:aa" or nil end,
 				reconcile = function(spec, vaps, macs, selfrun)
@@ -7972,18 +7973,33 @@ return {
 			end}
 			local save = inform._state.save
 			inform._state.save = function() end
+			-- The controller's two shapes, cut down: with the portal on GUESTIN
+			-- drops by default and REDIRECT_HTTP exists; with it off neither.
+			-- "none": no guest WLAN, so no guest rules at all.
 			local function push(st, portal)
 				local sys = "aaa.1.id=w1\nwireless.1.ssid=g\nwireless.1.parent=wifi0\n"
-					.. "wireless.1.is_guest=true\nredirector.status=" .. portal .. "\n"
-					.. "redirector.url=http://192.0.2.2:8880/guest/s/default/\n"
-					.. "ebtables.7.cmd=-t nat -A PREROUTING --in-interface ath0 -j GUESTIN\n"
+					.. "wireless.1.is_guest=" .. (portal == "none" and "false" or "true") .. "\n"
+					.. "redirector.status=" .. (portal == "enabled" and "enabled" or "disabled") .. "\n"
+				if portal == "enabled" then
+					sys = sys .. "redirector.url=http://192.0.2.2:8880/guest/s/default/\n"
+						.. "ebtables.5.cmd=-t nat -N GUESTIN -P DROP\n"
+						.. "ebtables.6.cmd=-t nat -N REDIRECT_HTTP\n"
+				elseif portal == "disabled" then
+					sys = sys .. "ebtables.5.cmd=-t nat -N GUESTIN -P ACCEPT\n"
+				end
+				if portal ~= "none" then
+					sys = sys .. "ebtables.7.cmd=-t nat -A PREROUTING --in-interface ath0 -j GUESTIN\n"
+						.. "ebtables.8.cmd=-t nat -A GUESTIN -p 0x86dd -j DROP\n"
+				end
 				inform.handle_response(cjson.encode({_type = "setparam", system_cfg = sys}),
 					st, {net = {lan_cpueth = "eth0"}})
 			end
 			local ok, err = pcall(function()
 				local st = sample_state({guest_authorized = {["de:ad:be:ef:00:02"] = 1}})
 				push(st, "enabled")
-				assert_true(st.guest_portal and st.guest_portal.enabled, "the portal's facts kept")
+				assert_true(st.guest_portal and st.guest_portal.enabled, "the guest rules kept")
+				assert_true(st.guest_portal.portal, "with the portal on")
+				assert_eq(table.concat(st.guest_portal.wlans, ","), "w1", "and the WLANs they hold")
 				assert_eq(st.guest_portal.unknown, nil, "the report is not persisted")
 				assert_true(type(st.guest_token) == "string" and st.guest_token:match("^%x+$") ~= nil
 					and #st.guest_token == 32, "a guest_token to report")
@@ -8005,11 +8021,30 @@ return {
 				assert_eq(calls.listen, 1, "a second push does not listen again")
 				assert_eq(st.guest_token, token, "nor change the token")
 				push(st, "disabled")
-				assert_eq(st.guest_portal, nil, "off")
-				assert_eq(calls.reconcile[3].spec, nil, "tables torn down")
+				assert_true(st.guest_portal and st.guest_portal.enabled, "portal off: the restrictions stay")
+				assert_false(st.guest_portal.portal, "without the portal")
+				local off = calls.reconcile[3].spec
+				assert_true(off and off.enabled, "and are rebuilt")
+				assert_eq(off.chains[1].policy, "accept", "from this push's rules")
+				assert_true(asked_ids.w1, "on the guest WLAN, whose stations need no authorization now")
+				assert_eq(st.guest_wlans.w1, nil, "(st.guest_wlans is the portal's)")
 				assert_eq(calls.closed, 1, "listener closed")
 				assert_eq(inform._guest_server, nil, "and forgotten")
+				assert_eq(inform._guest_ctx, nil, "no answer to give")
+				assert_not_nil(inform._guest_built, "the rules are built")
+				push(st, "none")
+				assert_eq(st.guest_portal, nil, "no guest WLAN: nothing")
+				assert_eq(calls.reconcile[4].spec, nil, "tables torn down")
 				assert_eq(inform._guest_built, nil, "nothing built")
+				-- What an older openUF stored: the facts, no rules.
+				local old = sample_state({adopted = true, cfgversion = "a1b2",
+					guest_portal = {enabled = true, url = "http://192.0.2.2:8880/guest/s/default/"}})
+				local err = with_stderr(function()
+					assert_eq(inform._guest_enforce(old), 0, "nothing built from it")
+				end)
+				assert_eq(#calls.reconcile, 4, "and the kernel's rules left as they are")
+				assert_eq(old.cfgversion, "", "the controller asked to push again")
+				assert_true(err:find("push again", 1, true) ~= nil, "said")
 			end)
 			inform._guestportal, inform._ucihelper, inform._state.save = real, nil, save
 			inform._guest_server, inform._guest_built, inform._guest_ctx = nil, nil, nil
@@ -8260,7 +8295,7 @@ return {
 			inform._inform_fails, inform._guest_selfrun_on, inform._guest_built = 0, false, "phy0-ap1=x"
 			local ok, err = pcall(function()
 				local ctx = {interval = 10, backoff = 10}
-				local st = {inform_url = "http://unifi:8080/inform", guest_portal = {enabled = true}}
+				local st = {inform_url = "http://unifi:8080/inform", guest_portal = {v = 2, enabled = true, portal = true, chains = {}}}
 				local function tick(up)
 					inform.http_post = up and function() return "body" end
 						or function() return nil, "connection refused" end
@@ -8304,7 +8339,17 @@ return {
 				st.guest_portal = nil
 				tick(false); tick(false); tick(false)
 				assert_eq(#calls, 2, "no portal: nothing to open")
-				st.guest_portal = {enabled = true}
+				tick(true)
+				st.guest_portal = {v = 2, enabled = true, portal = false, chains = {}}
+				tick(false); tick(false); tick(false)
+				assert_eq(#calls, 2, "guest rules without the portal: nobody waits on a login, nothing to open")
+				st.guest_selfrun = "off"
+				tick(false)
+				assert_eq(#links, 4, "nor are the guest WLANs taken down")
+				st.guest_selfrun = "pass"
+				st.guest_portal = nil
+				tick(false)
+				st.guest_portal = {v = 2, enabled = true, portal = true, chains = {}}
 				inform._guest_built = nil
 				tick(false)
 				assert_eq(#calls, 2, "no tables yet: remembered, not applied")
@@ -8354,13 +8399,14 @@ return {
 				garden_ips = real.garden_ips,
 				reconcile = function() built = built + 1; return 1 end,
 				listen = function() return {close = function() end} end, PORT = 1,
+				SPEC_VERSION = real.SPEC_VERSION,
 			}
 			local live = {}
 			inform._ucihelper = {wlanconf_ifnames = function() return live end}
 			local now = 1000
 			inform._time = function() return now end
 			local ok, err = pcall(function()
-				local st = sample_state({guest_portal = {enabled = true, url = "http://192.0.2.2/"},
+				local st = sample_state({guest_portal = {v = 2, enabled = true, portal = true, chains = {}, url = "http://192.0.2.2/"},
 					guest_token = "00"})
 				inform._guest_enforce(st)          -- startup: wireless not up yet
 				assert_eq(built, 1, "built once (with nothing to hook)")
@@ -8399,13 +8445,14 @@ return {
 					return 1
 				end,
 				listen = function() return {close = function() end} end, PORT = 1,
+				SPEC_VERSION = real.SPEC_VERSION,
 			}
 			inform._state.save = function() saved = saved + 1 end
 			inform._ucihelper = {wlanconf_ifnames = function() return {} end}
 			local now = 1000
 			inform._time = function() return now end
 			local ok, err = pcall(function()
-				local st = sample_state({guest_token = "00", guest_portal = {enabled = true,
+				local st = sample_state({guest_token = "00", guest_portal = {v = 2, enabled = true, portal = true, chains = {},
 					url = "http://192.0.2.2/", wg_allowed = {"a.example"}, wg_restricted = {}}})
 				inform._guest_wg_next = 0
 				assert_true(inform._guest_wg_resolve(st), "first resolve: an address appeared")
@@ -8442,7 +8489,7 @@ return {
 				built = 0
 				inform._guest_wg_next = 0
 				assert_false(inform._guest_wg_resync(sample_state({guest_token = "00",
-					guest_portal = {enabled = true, url = "http://192.0.2.2/"}})),
+					guest_portal = {v = 2, enabled = true, portal = true, chains = {}, url = "http://192.0.2.2/"}})),
 					"no garden: no refresh")
 				assert_eq(built, 0, "and no rebuild")
 			end)
@@ -8514,7 +8561,7 @@ return {
 			local now = 1000
 			inform._time = function() return now end
 			local ok, err = pcall(function()
-				local st = sample_state({guest_token = "00", guest_portal = {enabled = true,
+				local st = sample_state({guest_token = "00", guest_portal = {v = 2, enabled = true, portal = true, chains = {},
 					url = "http://192.0.2.2/", wg_allowed = {"a.example", "b.example"},
 					wg_restricted = {}}})
 				inform._guest_wg_next, inform._guest_wg_sig = 0, nil
@@ -8782,7 +8829,7 @@ return {
 			inform._state.save = function() end
 			inform._inform_fails, inform._guest_selfrun_on = 0, false
 			local ok, err = pcall(function()
-				local st = {guest_portal = {enabled = true}, guest_selfrun = "off",
+				local st = {guest_portal = {v = 2, enabled = true, portal = true, chains = {}}, guest_selfrun = "off",
 					guest_vaps_down = {"phy0-ap1", "phy1-ap1"}, sched_vaps_down = {"phy1-ap1"}}
 				with_stderr(function() inform._guest_selfrun(st, true) end)
 				assert_eq(table.concat(ups, " "), "phy0-ap1", "only the one the schedule does not hold")
@@ -8812,7 +8859,7 @@ return {
 			inform._state.save = function() saves = saves + 1 end
 			inform._inform_fails, inform._guest_selfrun_on = 0, false
 			local ok, err = pcall(function()
-				local st = {guest_portal = {enabled = true}, guest_selfrun = "off",
+				local st = {guest_portal = {v = 2, enabled = true, portal = true, chains = {}}, guest_selfrun = "off",
 					guest_vaps_down = {"phy0-ap1", "phy1-ap1", "phy0-ap2", "gone0"}}
 				local log = with_stderr(function() assert_true(inform._guest_selfrun(st, true), "changed") end)
 				assert_eq(table.concat(tried, " "), "phy0-ap1 phy1-ap1", "only the ones still down")

@@ -359,6 +359,30 @@ The ebtables ruleset, all `-t nat`:
 So the controller ships its whole enforcement as ebtables + iptables; the device owns the
 `AUTHORIZED_GUESTS` membership and a local HTTP/DNS answerer for the redirect marks.
 
+**With the portal off the guest rules still come** (`ubntconf/YcZSaTCMOYFEMGE`, 10.6.106;
+lab capture 2026-12-04). The builder emits them for every `is_guest` WLAN and keys only
+the portal's parts on `portal_enabled`:
+
+| | Portal off | Portal on |
+|---|---|---|
+| `GUESTIN` policy | `ACCEPT` | `DROP` |
+| ARP accepted | `-p arp --arp-opcode Request` (both chains) | `-p arp` |
+| `GUEST_DNS` policy | `ACCEPT`, no rules | `DROP`, then `AUTHORIZED_GUESTS`, `REDIRECT_DNS` |
+| portal accepts, `REDIRECT_HTTP(S)`, `AUTHORIZED_GUESTS`, `REDIRECT_DNS`, `iptables.*` | absent | present |
+| `redirector.status`, `dnsmasq.status` | `disabled` | `enabled` |
+
+Pushed either way: EAPOL per guest VAP, broadcast DHCP, IPv6 / other broadcast / `224/4`
+drops, `CAPTIVE_PORTAL` (`config.captive_portal_subnets` accepts), the walled garden, the
+`restricted_subnet_*` drops, and with `guest_access.restricted_dns_enabled`:
+
+    -t nat -N ALLOW_DNS_SERVERS -P DROP
+    -t nat -A ALLOW_DNS_SERVERS -p 0x800 --ip-dst <server> -j ACCEPT      # per restricted_dns_servers
+    -t nat -I GUESTIN -p 0x800 --ip-proto 17 --ip-dport 53 -j ALLOW_DNS_SERVERS
+    -t nat -I GUESTIN -p 0x800 --ip-proto 6  --ip-dport 53 -j ALLOW_DNS_SERVERS
+
+Stock firmware replays every `ebtables.<n>.cmd` as is, gated only on `ebtables.status`
+(U7LR 6.8.2 `ubntbox`); `redirector.status` does not gate it.
+
 **Station `authorized` is the portal state, and the controller reconciles it every inform.**
 `devmgr/dhdeXcHqLRBKMUZk` runs per `vap_table[].sta_table[]` entry; on a guest VAP with the
 portal on: no active guest record but `authorized` true → `unauthorize-guest` +
@@ -391,15 +415,19 @@ record's value is copied from the stats inform (`devmgr/PGOcbDWlbnYQdFW:1040`,
 is unverified (macOS case-folding hides the decrypting class); openUF sends 32 random hex
 characters, persisted, while the portal is on.
 
-**openUF's enforcement** (⚠️ lab-validated only). `guestportal.lua` reads the facts out of
-the pushed guest rules — the `(ip, port)` ACCEPTs (8880, 8843, 8881 to `<ctl>`), the
-`-I … -j REDIRECT_HTTP` intercept (8882 to `<ctl>`), the `--ip-dst … -j DROP` subnets and
-`redirector.url` — classifies every known shape, logs any other guest-chain rule as
-unrecognised, and builds its own nft chains in the controller's order. Marked HTTP gets
-`ether daddr` set to the bridge MAC plus `pkttype host` (ebtables `redirect`) and is
-NAT-redirected to port 8820, where the inform loop answers with the `302`. Deliberate gaps:
-unauthorized DNS is passed rather than answered locally, marked HTTPS is dropped rather
-than answered, and the `redirect` needs an IPv4 address on the guest VAP's bridge.
+**openUF's enforcement** (⚠️ lab-validated only). `guestportal.lua` translates every
+pushed guest-chain rule into nft in the chain and position the push gives it (`-I` heads
+the chain, `-A` ends it; ebtables index order), each chain's policy as its last rule, portal
+on or off. Matches: `-p`/`--proto`, `--in-interface` (a hooked guest VAP), `--pkttype-type`,
+`--ip-proto`, `--ip-sport`/`--ip-dport`, `--ip-src`/`--ip-dst`, `--arp-opcode`; targets
+`ACCEPT`/`DROP`/`RETURN` or a declared chain. Any other shape is logged as unrecognised and
+left out. The device fills its own parts: `AUTHORIZED_GUESTS` (the authorized set, then
+selfrun), the three domain chains (resolved garden), and the `REDIRECT_*` chains. Marked
+HTTP gets `ether daddr` set to the bridge MAC plus `pkttype host` (ebtables `redirect`) and
+is NAT-redirected to port 8820, where the inform loop answers with the `302`. Deliberate
+gaps: `REDIRECT_DNS` accepts (DNS passes to the server asked) rather than answering
+locally, `REDIRECT_HTTPS` drops rather than answering, and the `redirect` needs an IPv4
+address on the guest VAP's bridge.
 
 | Wire (all `{"_type":"cmd", …, "mac":"…"}`) | Sent when |
 |---|---|
@@ -452,8 +480,8 @@ What the AP does with it (firmware-confirmed for BZ2 3.9.27 and 4.0.15, identica
 
 openUF keeps the value as `st.guest_selfrun`, where only `off` is off. Selfrun starts after
 3 failed informs in a row (`GUEST_SELFRUN_FAILS`) and ends with the first answer. With
-`pass`, the `selfrun` chain (jumped from `guestin` right after the authorized accept) gets
-`meta pkttype other accept`, the firmware's AUTHORIZED_GUESTS position. With `off` the guest
+`pass`, the `selfrun` chain (jumped from `authorized_guests` after the authorized accept)
+gets `accept`: the firmware's `-A AUTHORIZED_GUESTS -j ACCEPT`. With `off` the guest
 VAPs go down by `ip link set`, their names kept in `st.guest_vaps_down` so they return even
 across a daemon restart. On return openUF keeps its authorized list instead of clearing it,
 because the controller re-authorizes the same guests either way — a deliberate difference.
@@ -491,8 +519,8 @@ either an address or a name, and which list it is in does not decide how it trav
 and per restricted address `-t nat -A GUESTIN -p 0x800 --ip-dst <net> -j DROP`. **These
 carry no port**, unlike the portal's own accepts (`--ip-proto 6 --ip-dport 8880 --ip-dst
 <ctl>`) — a parser that required one rejected both lines as unknown shapes and left an IP
-walled-garden entry silently unenforced. The egress rule matches `--ip-src`, so the reply
-direction needs its own list (`spec.accept_out`).
+walled-garden entry silently unenforced. The egress rule matches `--ip-src`, which lets the
+replies back.
 
 **The domain half.** Three empty chains and the jumps into them, gated on the site having
 any garden domain (`devmgr/kDxteQiUX`):

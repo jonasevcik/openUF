@@ -126,8 +126,9 @@ M.FIELDS = {
 	-- Per-client WiFi Speed Limits from rate-update ({mac = {up=, down=}}
 	-- kbps, -1 = none), one association each (inform._shaper_resync).
 	sta_rates                 = "table",
-	-- The portal's enforcement facts (guestportal.parse) while it is on;
-	-- the nft tables are rebuilt from it at startup.
+	-- The guest WLANs' rules as translated (guestportal.parse) while any
+	-- guest WLAN has them, portal on or off; the nft tables are rebuilt from
+	-- it at startup.
 	guest_portal              = "table",
 	-- mgmt_cfg selfrun_guest_mode: "pass" lets guests through while the
 	-- controller is unreachable, "off" takes the guest WLANs down.

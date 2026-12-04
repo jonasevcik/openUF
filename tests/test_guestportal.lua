@@ -96,6 +96,70 @@ local GARDEN = table.concat({
 	"dnsmasq.walled_garden.1.site.1.restricted=ads.example.org",
 }, "\n") .. "\n"
 
+-- A guest WLAN with the portal OFF, as the 10.6.106 lab pushed it
+-- (2026-12-04), verbatim: guest_access portal_enabled=false,
+-- restricted_dns_enabled with two servers, allowed_subnet_1=198.51.100.7,
+-- allowed_subnet_2=www.example.net, the three default restricted subnets.
+-- GUESTIN's policy is ACCEPT and only the restrictions come; ARP is accepted
+-- as requests only (the portal-on push accepts any ARP).
+local PORTAL_OFF = table.concat({
+	"ebtables.status=enabled",
+	"ebtables.1.cmd=-t nat -A PREROUTING --in-interface ath0 -d BGA -j DROP",
+	"ebtables.9.cmd=-t nat -N GUESTIN -P ACCEPT",
+	"ebtables.10.cmd=-t nat -N GUESTOUT -P ACCEPT",
+	"ebtables.11.cmd=-t nat -A PREROUTING --in-interface ath2 -j GUESTIN",
+	"ebtables.12.cmd=-t nat -A POSTROUTING --out-interface ath2 -j GUESTOUT",
+	"ebtables.13.cmd=-t nat -A GUESTIN --in-interface ath2 --proto 0x888e -j ACCEPT",
+	"ebtables.14.cmd=-t nat -A PREROUTING --in-interface ath3 -j GUESTIN",
+	"ebtables.15.cmd=-t nat -A POSTROUTING --out-interface ath3 -j GUESTOUT",
+	"ebtables.16.cmd=-t nat -A GUESTIN --in-interface ath3 --proto 0x888e -j ACCEPT",
+	"ebtables.17.cmd=-t nat -A GUESTIN -p 0x800 --pkttype-type broadcast --ip-proto 17 --ip-sport 68 --ip-dport 67 -j ACCEPT",
+	"ebtables.18.cmd=-t nat -A GUESTIN -p arp --arp-opcode Request -j ACCEPT",
+	"ebtables.19.cmd=-t nat -N GUEST_DNS -P ACCEPT",
+	"ebtables.20.cmd=-t nat -A GUESTIN -p 0x800 --ip-proto 17 --ip-dport 53 -j GUEST_DNS",
+	"ebtables.21.cmd=-t nat -A GUESTIN -p 0x800 --ip-proto 6 --ip-dport 53 -j GUEST_DNS",
+	"ebtables.22.cmd=-t nat -A GUESTIN -p 0x86dd -j DROP",
+	"ebtables.23.cmd=-t nat -A GUESTIN --pkttype-type broadcast -j DROP",
+	"ebtables.24.cmd=-t nat -A GUESTOUT -p 0x800 --pkttype-type broadcast --ip-proto 17 --ip-sport 67 --ip-dport 68 -j ACCEPT",
+	"ebtables.25.cmd=-t nat -A GUESTOUT -p arp --arp-opcode Request -j ACCEPT",
+	"ebtables.26.cmd=-t nat -A GUESTOUT -p 0x86dd -j DROP",
+	"ebtables.27.cmd=-t nat -A GUESTOUT --pkttype-type broadcast -j DROP",
+	"ebtables.28.cmd=-t nat -N CAPTIVE_PORTAL -P RETURN",
+	"ebtables.29.cmd=-t nat -A GUESTIN -p 0x800 --ip-proto 6 --ip-dport 443 -j CAPTIVE_PORTAL",
+	"ebtables.30.cmd=-t nat -I GUESTIN -p 0x800 --ip-dst 198.51.100.7 -j ACCEPT",
+	"ebtables.31.cmd=-t nat -I GUESTOUT -p 0x800 --ip-src 198.51.100.7 -j ACCEPT",
+	"ebtables.32.cmd=-t nat -N ALLOWED_DOMAIN_IN -P RETURN",
+	"ebtables.33.cmd=-t nat -I GUESTIN -p 0x800 -j ALLOWED_DOMAIN_IN",
+	"ebtables.34.cmd=-t nat -N ALLOWED_DOMAIN_OUT -P RETURN",
+	"ebtables.35.cmd=-t nat -I GUESTOUT -p 0x800 -j ALLOWED_DOMAIN_OUT",
+	"ebtables.36.cmd=-t nat -A GUESTIN -p 0x800 --ip-dst 224.0.0.0/4 -j DROP",
+	"ebtables.37.cmd=-t nat -A GUESTOUT -p 0x800 --ip-dst 224.0.0.0/4 -j DROP",
+	"ebtables.38.cmd=-t nat -N RESTRICTED_DOMAIN_IN -P RETURN",
+	"ebtables.39.cmd=-t nat -A GUESTIN -p 0x800 -j RESTRICTED_DOMAIN_IN",
+	"ebtables.40.cmd=-t nat -A GUESTIN -p 0x800 --ip-dst 192.168.0.0/16 -j DROP",
+	"ebtables.41.cmd=-t nat -A GUESTIN -p 0x800 --ip-dst 10.0.0.0/8 -j DROP",
+	"ebtables.42.cmd=-t nat -A GUESTIN -p 0x800 --ip-dst 172.16.0.0/12 -j DROP",
+	"ebtables.43.cmd=-t nat -N ALLOW_DNS_SERVERS -P DROP",
+	"ebtables.44.cmd=-t nat -A ALLOW_DNS_SERVERS -p 0x800 --ip-dst 198.51.100.53 -j ACCEPT",
+	"ebtables.45.cmd=-t nat -A ALLOW_DNS_SERVERS -p 0x800 --ip-dst 198.51.100.54 -j ACCEPT",
+	"ebtables.46.cmd=-t nat -I GUESTIN -p 0x800 --ip-proto 17 --ip-dport 53 -j ALLOW_DNS_SERVERS",
+	"ebtables.47.cmd=-t nat -I GUESTIN -p 0x800 --ip-proto 6 --ip-dport 53 -j ALLOW_DNS_SERVERS",
+	"ebtables.48.cmd=-t broute -A BROUTING -i ath2 -p 802_1Q -j DROP",
+	"iptables.status=disabled",
+	"redirector.status=disabled",
+	"dnsmasq.status=disabled",
+	"dnsmasq.walled_garden.1.status=enabled",
+	"dnsmasq.walled_garden.1.site.1.allowed=www.example.net",
+}, "\n") .. "\n"
+
+-- A chain's rules, by nft name.
+local function chain(spec, name)
+	for _, c in ipairs(spec.chains) do
+		if c.name == name then return c end
+	end
+	return nil
+end
+
 -- OpenWrt 25.12's nslookup, as read on the Archer C5: repeated Name:/Address:
 -- pairs, A and AAAA together, and the resolver's own address BEFORE the first
 -- Name: line.
@@ -183,41 +247,117 @@ local ARP = table.concat({
 
 return {
 	{
-		name = "guestportal: the lab capture parses to the portal's facts, every shape known",
+		name = "guestportal: the portal-on lab capture replays rule by rule, every shape known",
 		fn = function()
 			local s = gp.parse(CAPTURE)
-			assert_true(s.enabled, "portal on")
+			assert_true(s.enabled, "guest rules to enforce")
+			assert_true(s.portal, "portal on")
+			assert_eq(s.v, gp.SPEC_VERSION, "the shape is versioned")
 			assert_eq(s.url, "http://" .. CTL .. ":8880/guest/s/default/", "redirector.url")
 			assert_eq(#s.unknown, 0, "no guest rule left unrecognised")
 			assert_eq(table.concat(s.devs, ","), "ath0,ath1", "the GUESTIN hooks")
-			local acc = {}
-			for _, a in ipairs(s.accept) do acc[#acc + 1] = a.ip .. ":" .. a.port end
-			assert_eq(table.concat(acc, ","), CTL .. ":8880," .. CTL .. ":8843," .. CTL .. ":8881",
-				"the portal ports a guest may always reach")
-			assert_eq(#s.intercept, 1, "one -I ... -j REDIRECT_HTTP")
-			assert_eq(s.intercept[1].port, 8882, "the redirect_pattern port")
-			assert_eq(table.concat(s.restrict, ","), "224.0.0.0/4,192.168.0.0/16,10.0.0.0/8,172.16.0.0/12",
-				"inbound drops in push order")
-			assert_eq(table.concat(s.restrict_out, ","), "224.0.0.0/4", "outbound multicast drop")
+			local gin = chain(s, "guestin")
+			assert_eq(gin.policy, "drop", "-P DROP")
+			assert_eq(gin.rules[1], "ether type ip ip daddr " .. CTL .. " tcp dport 8881 accept",
+				"the last -I heads the chain")
+			assert_eq(gin.rules[2], "ether type ip ip daddr " .. CTL .. " tcp dport 8882 jump redirect_http",
+				"the first -I after it")
+			assert_eq(gin.rules[3], "ether type 0x888e accept", "then the -A rules in push order")
+			assert_eq(gin.rules[5], "ether type ip meta pkttype broadcast udp sport 68 udp dport 67 accept", "DHCP")
+			assert_eq(gin.rules[6], "ether type arp accept", "any ARP while the portal is on")
+			assert_eq(gin.rules[#gin.rules], "ether type ip tcp dport 443 jump redirect_https", "last -A")
+			assert_eq(#gin.rules, 20, "every GUESTIN rule")
+			assert_eq(chain(s, "guest_dns").policy, "drop", "GUEST_DNS -P DROP")
+			assert_eq(chain(s, "captive_portal").policy, nil, "RETURN is falling off the end")
+			assert_eq(#chain(s, "authorized_guests").rules, 0, "pushed empty")
+			assert_true(chain(s, "redirect_http").own, "the redirects are the device's")
+			assert_eq(#chain(s, "redirect_http").rules, 0, "their mark/redirect pair is not stored")
+			assert_eq(table.concat(chain(s, "guestout").rules, " | "),
+				"ether type ip meta pkttype broadcast udp sport 67 udp dport 68 accept | ether type arp accept"
+				.. " | ether type ip6 drop | meta pkttype broadcast drop | ether type ip ip daddr 224.0.0.0/4 drop",
+				"GUESTOUT verbatim")
+		end
+	},
+	{
+		name = "guestportal: with the portal off the restrictions are still enforced, policy ACCEPT",
+		fn = function()
+			local s = gp.parse(PORTAL_OFF)
+			assert_true(s.enabled, "a guest WLAN without the portal still has rules")
+			assert_false(s.portal, "but no portal")
+			assert_eq(#s.unknown, 0, "every shape known")
+			local gin = chain(s, "guestin")
+			assert_eq(gin.policy, "accept", "-P ACCEPT")
+			assert_eq(table.concat(gin.rules, "\n"), table.concat({
+				"ether type ip tcp dport 53 jump allow_dns_servers",
+				"ether type ip udp dport 53 jump allow_dns_servers",
+				"ether type ip jump allowed_domain_in",
+				"ether type ip ip daddr 198.51.100.7 accept",
+				"ether type 0x888e accept",
+				"ether type 0x888e accept",
+				"ether type ip meta pkttype broadcast udp sport 68 udp dport 67 accept",
+				"ether type arp arp operation request accept",
+				"ether type ip udp dport 53 jump guest_dns",
+				"ether type ip tcp dport 53 jump guest_dns",
+				"ether type ip6 drop",
+				"meta pkttype broadcast drop",
+				"ether type ip tcp dport 443 jump captive_portal",
+				"ether type ip ip daddr 224.0.0.0/4 drop",
+				"ether type ip jump restricted_domain_in",
+				"ether type ip ip daddr 192.168.0.0/16 drop",
+				"ether type ip ip daddr 10.0.0.0/8 drop",
+				"ether type ip ip daddr 172.16.0.0/12 drop",
+			}, "\n"), "GUESTIN as pushed: the DNS allow-list first, nothing of openUF's ahead of it")
+			local dns = chain(s, "allow_dns_servers")
+			assert_eq(dns.policy, "drop", "a server off the list is dropped")
+			assert_eq(table.concat(dns.rules, ","),
+				"ether type ip ip daddr 198.51.100.53 accept,ether type ip ip daddr 198.51.100.54 accept", "the list")
+			assert_eq(chain(s, "guest_dns").policy, "accept", "GUEST_DNS -P ACCEPT")
+			assert_nil(chain(s, "redirect_http"), "no portal chains")
+			assert_eq(table.concat(s.wg_allowed, ","), "www.example.net", "the garden's domain half")
 		end
 	},
 	{
 		name = "guestportal: off, partial or unusable pushes",
 		fn = function()
-			local off = gp.parse(CAPTURE:gsub("redirector%.status=enabled", "redirector.status=disabled"))
-			assert_false(off.enabled, "redirector.status=disabled is off")
+			local none = gp.parse("redirector.status=disabled\nebtables.status=disabled\n")
+			assert_false(none.enabled, "no guest WLAN: nothing to enforce")
 			assert_eq(gp.parse("radio.1.channel=6\n"), nil, "no redirector.status: a partial push says nothing")
 			local hdr = gp.parse(CAPTURE:gsub("redirector%.url=[^\n]*",
 				'redirector.url=http://' .. CTL .. '/a"b'))
 			assert_eq(hdr.url, nil, "a URL that cannot go into a Location header is refused")
-			assert_false(hdr.enabled, "and without a URL the portal is not enforced")
-			local nohook = gp.parse("redirector.status=enabled\nredirector.url=http://" .. CTL .. "/\n")
+			assert_false(hdr.portal, "and without a URL there is no portal to send a guest to")
+			assert_true(hdr.enabled, "but the rules still hold")
+			local nohook = gp.parse("redirector.status=enabled\nredirector.url=http://" .. CTL .. "/\n"
+				.. "ebtables.1.cmd=-t nat -N GUESTIN -P DROP\n")
 			assert_false(nohook.enabled, "no GUESTIN hook: nothing to enforce on")
 			local odd = gp.parse(CAPTURE .. "ebtables.60.cmd=-t nat -A GUESTIN -p 0x800 --ip-dst 300.1.1.1/8 -j DROP\n"
 				.. "ebtables.61.cmd=-t nat -A GUESTIN -p 0x800 --ip-proto 6 --ip-dport 99999 --ip-dst " .. CTL .. " -j ACCEPT\n"
-				.. "ebtables.62.cmd=-t nat -A GUESTIN -j CAPTIVE_PORTAL --something new\n")
-			assert_eq(#odd.unknown, 3, "a bad address, a bad port and a new shape are reported, not spliced")
-			assert_eq(#odd.restrict, 4, "the bad subnet was not taken")
+				.. "ebtables.62.cmd=-t nat -A GUESTIN -j CAPTIVE_PORTAL --something new\n"
+				.. "ebtables.63.cmd=-t nat -A GUESTIN -p 0x800 -j NOWHERE\n"
+				.. "ebtables.64.cmd=-t nat -A GUESTIN --in-interface ath9 -j ACCEPT\n"
+				.. "ebtables.65.cmd=-t nat -A GUESTIN --ip-dst 198.51.100.1 -j DROP\n"
+				.. "ebtables.66.cmd=-t nat -N GUESTOUT -P DROP\n"
+				.. "ebtables.67.cmd=-t nat -A REDIRECT_HTTP -j ACCEPT\n")
+			assert_eq(#odd.unknown, 8, "a bad address, a bad port, a new option, an undeclared jump, "
+				.. "an unhooked interface, an IP match without -p, a second declaration and an own chain's rule")
+			for _, r in ipairs(chain(odd, "guestin").rules) do
+				assert_nil(r:find("300.1.1.1", 1, true), "the bad subnet was not taken")
+			end
+			assert_eq(#chain(odd, "guestin").rules, 20, "and nothing else was")
+			assert_eq(chain(odd, "guestout").policy, "accept", "the first declaration stands")
+		end
+	},
+	{
+		name = "guestportal: the rules run in index order, not blob order",
+		fn = function()
+			local s = gp.parse("redirector.status=disabled\n"
+				.. "ebtables.12.cmd=-t nat -A GUESTIN -p 0x86dd -j DROP\n"
+				.. "ebtables.2.cmd=-t nat -A PREROUTING --in-interface ath0 -j GUESTIN\n"
+				.. "ebtables.11.cmd=-t nat -A GUESTIN -p arp -j ACCEPT\n"
+				.. "ebtables.1.cmd=-t nat -N GUESTIN -P ACCEPT\n")
+			assert_true(s.enabled, "declared and hooked")
+			assert_eq(table.concat(chain(s, "guestin").rules, ","), "ether type arp accept,ether type ip6 drop",
+				"11 before 12")
 		end
 	},
 	{
@@ -228,13 +368,11 @@ return {
 			assert_eq(table.concat(s.wg_allowed, ","), "www.example.net,example.com",
 				"allowed sites in push order (the controller's own order is a Java Set's)")
 			assert_eq(table.concat(s.wg_restricted, ","), "ads.example.org", "restricted sites")
-			assert_eq(table.concat(s.accept_out, ","), "198.51.100.7", "the egress twin of an IP entry")
-			local portless
-			for _, a in ipairs(s.accept) do
-				if a.port == nil then portless = a.ip end
-			end
-			assert_eq(portless, "198.51.100.7", "an IP entry is accepted on every port, not just the portal's")
-			assert_eq(#s.accept, 4, "the three portal accepts plus the garden's")
+			assert_eq(chain(s, "guestout").rules[2], "ether type ip ip saddr 198.51.100.7 accept",
+				"the egress twin of an IP entry, at the head under ALLOWED_DOMAIN_OUT's jump")
+			local gin = chain(s, "guestin").rules
+			assert_eq(gin[3], "ether type ip jump allowed_domain_in", "the domain chain")
+			assert_eq(gin[4], "ether type ip ip daddr 198.51.100.7 accept", "an IP entry, on every port")
 		end
 	},
 	{
@@ -397,32 +535,27 @@ return {
 		end
 	},
 	{
-		name = "guestportal: reconcile enforces the garden, allowed above every drop",
+		name = "guestportal: reconcile fills the garden's chains, allowed above every drop",
 		fn = function()
 			local spec = gp.parse(CAPTURE .. GARDEN)
 			local garden = {allowed = {"198.51.100.20", "198.51.100.21"}, restricted = {"198.51.100.30"}}
-			local cmds, r = with_capture(function()
-				assert_eq(gp.reconcile(spec, VAPS, {}, false, garden), 38,
-					"the lab's 31 plus two allowed in, two allowed out, one restricted and the IP entry's two")
-			end)
+			local cmds, r = with_capture(function() gp.reconcile(spec, VAPS, {}, false, garden) end)
 			assert_eq(r.runs, 1, "still one nft transaction")
-			local allow = find(cmds, "guestin ip daddr 198.51.100.20 accept")
-			local allow_out = find(cmds, "guestout ip saddr 198.51.100.20 accept")
-			local ip_entry = find(cmds, "guestin ip daddr 198.51.100.7 accept")
-			local restrict = find(cmds, "guestin ip daddr 198.51.100.30 drop")
-			local mcast = find(cmds, "guestin ip daddr 224.0.0.0/4 drop")
-			local authorized = find(cmds, "ether saddr @authorized meta pkttype other accept")
-			local last = find(cmds, "guestin drop")
+			local jump = find(cmds, "guestin ether type ip jump allowed_domain_in")
+			local allow = find(cmds, "allowed_domain_in ip daddr 198.51.100.20 accept")
+			local allow_out = find(cmds, "allowed_domain_out ip saddr 198.51.100.20 accept")
+			local restrict = find(cmds, "restricted_domain_in ip daddr 198.51.100.30 drop")
+			local mcast = find(cmds, "guestin ether type ip ip daddr 224.0.0.0/4 drop")
+			local to_restricted = find(cmds, "guestin ether type ip jump restricted_domain_in")
+			local authorized = find(cmds, "guestin ether type ip meta pkttype other jump authorized_guests")
 			assert_not_nil(allow, "an allowed site is accepted")
 			assert_not_nil(allow_out, "and its replies leave")
-			assert_not_nil(ip_entry, "the IP entry is accepted on every port")
-			assert_true(allow < mcast and ip_entry < mcast, "allowed comes before every drop")
-			assert_true(restrict < authorized, "a restricted site holds for an authorized guest too")
-			assert_true(restrict < last, "and before the policy drop")
-			assert_eq(find(cmds, "ALLOWED_DOMAIN"), nil, "the chains are the firmware's; the rules are inline")
+			assert_not_nil(restrict, "a restricted site is dropped")
+			assert_true(jump < mcast, "allowed comes before every drop")
+			assert_true(to_restricted < authorized, "a restricted site holds for an authorized guest too")
 			local bare = with_capture(function() gp.reconcile(spec, VAPS, {}, false) end)
 			assert_eq(find(bare, "198.51.100.20"), nil, "no garden passed: no resolved rules")
-			assert_not_nil(find(bare, "guestin ip daddr 198.51.100.7 accept"),
+			assert_not_nil(find(bare, "guestin ether type ip ip daddr 198.51.100.7 accept"),
 				"but the IP half needs no resolver")
 		end
 	},
@@ -437,42 +570,69 @@ return {
 		end
 	},
 	{
-		name = "guestportal: reconcile builds the chains in the controller's order",
+		name = "guestportal: reconcile builds every pushed chain, and the device's own parts",
 		fn = function()
 			local spec = gp.parse(CAPTURE)
 			local cmds, r = with_capture(function()
-				assert_eq(gp.reconcile(spec, VAPS, {"de:ad:be:ef:00:02"}, true), 31,
-					"every rule counted (30 in the lab with one bridged VAP)")
+				assert_eq(gp.reconcile(spec, VAPS, {"de:ad:be:ef:00:02"}, true), 43,
+					"pre, post, GUESTIN 20+1, GUESTOUT 5+1, GUEST_DNS 4+1, REDIRECT_HTTP 4, "
+					.. "REDIRECT_HTTPS 1, AUTHORIZED_GUESTS 2, REDIRECT_DNS 1, NAT 1")
 			end)
 			assert_eq(r.runs, 1, "both tables in one nft run")
-			assert_nil(find(cmds, "rate_"), "rate limits are the shaper's (per-client tc classes)")
 			assert_eq(cmds[2], "nft delete table bridge openuf_guest", "starts from scratch")
 			assert_eq(cmds[4], "nft delete table ip openuf_guest", "both tables")
 			assert_not_nil(find(cmds, [[iifname { "phy0-ap1", "phy1-ap1" } jump guestin]]), "ingress hook on both VAPs")
 			assert_not_nil(find(cmds, [[oifname { "phy0-ap1", "phy1-ap1" } jump guestout]]), "egress hook")
 			local intercept = find(cmds, "ip daddr " .. CTL .. " tcp dport 8882 jump redirect_http")
 			local portal = find(cmds, "ip daddr " .. CTL .. " tcp dport 8880 accept")
-			local dns = find(cmds, "ether type ip udp dport 53 accept")
-			local v6 = find(cmds, "ether type ip6 drop")
-			local rfc1918 = find(cmds, "guestin ip daddr 10.0.0.0/8 drop")
-			local authorized = find(cmds, "ether saddr @authorized meta pkttype other accept")
-			local http = find(cmds, "guestin tcp dport 80 jump redirect_http")
-			local last = find(cmds, "guestin drop")
+			local dns = find(cmds, "guestin ether type ip udp dport 53 jump guest_dns")
+			local v6 = find(cmds, "guestin ether type ip6 drop")
+			local rfc1918 = find(cmds, "guestin ether type ip ip daddr 10.0.0.0/8 drop")
+			local authorized = find(cmds, "guestin ether type ip meta pkttype other jump authorized_guests")
+			local http = find(cmds, "guestin ether type ip tcp dport 80 jump redirect_http")
+			local last = find(cmds, "add rule bridge openuf_guest guestin drop")
 			assert_true(intercept < portal and portal < rfc1918, "the portal is reachable before any drop")
 			assert_true(dns < rfc1918, "DNS to a private resolver passes")
 			assert_true(v6 < authorized, "IPv6 is dropped even for an authorized guest")
 			assert_true(rfc1918 < authorized, "restricted subnets hold for an authorized guest")
 			assert_true(authorized < http and http < last, "authorized passes; the rest of :80 is answered locally")
-			local selfrun = find(cmds, "guestin jump selfrun")
-			assert_true(authorized < selfrun and selfrun < http, "selfrun after the authorized accept, before :80")
-			assert_not_nil(find(cmds, "selfrun meta pkttype other accept"), "selfrun applied")
+			local member = find(cmds, "authorized_guests ether saddr @authorized accept")
+			local selfrun = find(cmds, "authorized_guests jump selfrun")
+			assert_true(member < selfrun, "AUTHORIZED_GUESTS: the ledger, then selfrun's ACCEPT-all")
+			assert_not_nil(find(cmds, "add rule bridge openuf_guest selfrun accept"), "selfrun applied")
+			assert_not_nil(find(cmds, "guest_dns ether type ip udp dport 53 jump authorized_guests"),
+				"an authorized guest's DNS goes through")
+			assert_not_nil(find(cmds, "redirect_dns accept"), "the rest passes on: openUF runs no resolver")
+			assert_not_nil(find(cmds, "add rule bridge openuf_guest guest_dns drop"), "GUEST_DNS's policy")
+			assert_not_nil(find(cmds, "redirect_https drop"), "no HTTPS answer")
 			assert_not_nil(find(cmds, [[iifname "phy0-ap1" ether daddr set 02:00:00:00:00:aa meta pkttype set host accept]]),
 				"marked frames go up to the bridge")
-			assert_not_nil(find(cmds, "guestout ip daddr 224.0.0.0/4 drop"), "outbound multicast")
+			assert_not_nil(find(cmds, "guestout ether type ip ip daddr 224.0.0.0/4 drop"), "outbound multicast")
 			assert_not_nil(find(cmds, "add element bridge openuf_guest authorized { de:ad:be:ef:00:02 }"), "the ledger")
 			assert_not_nil(find(cmds, "meta mark and 0xc0000000 == 0x40000000 meta l4proto tcp redirect to :8820"),
 				"NAT to the answer's port")
-			assert_eq(find(cmds, "443"), nil, "no HTTPS answer: 443 falls to the drop")
+		end
+	},
+	{
+		name = "guestportal: reconcile with the portal off enforces the restrictions and answers nothing",
+		fn = function()
+			local spec = gp.parse(PORTAL_OFF)
+			local garden = {allowed = {"198.51.100.20"}}
+			local cmds = with_capture(function()
+				assert_eq(gp.reconcile(spec, VAPS, {}, false, garden), 35,
+					"pre, post, GUESTIN 18+1, GUESTOUT 7+1, GUEST_DNS 0+1, the garden's 2, ALLOW_DNS_SERVERS 2+1")
+			end)
+			local first = find(cmds, "add rule bridge openuf_guest guestin ")
+			assert_eq(cmds[first], "nft add rule bridge openuf_guest guestin ether type ip tcp dport 53 jump allow_dns_servers",
+				"the DNS allow-list heads GUESTIN")
+			assert_not_nil(find(cmds, "add rule bridge openuf_guest allow_dns_servers drop"), "and drops the rest")
+			assert_not_nil(find(cmds, "guestin ether type ip ip daddr 192.168.0.0/16 drop"), "restricted subnets")
+			assert_not_nil(find(cmds, "add rule bridge openuf_guest guestin accept"), "policy ACCEPT")
+			assert_eq(find(cmds, "guestin drop"), nil, "no default drop")
+			assert_eq(find(cmds, "redirect"), nil, "no redirect")
+			assert_eq(cmds[#cmds], "nft delete table ip openuf_guest", "and no NAT table left behind")
+			assert_eq(find(cmds, "dport 53 accept"), nil, "no DNS accept of openUF's own anywhere")
+			assert_not_nil(find(cmds, "allowed_domain_out ip saddr 198.51.100.20 accept"), "the garden")
 		end
 	},
 	{
@@ -505,7 +665,7 @@ return {
 			assert_eq(find(cmds, "ether daddr set"), nil, "no bridge MAC to hand frames to")
 			assert_true(err:find("not bridged", 1, true) ~= nil, "unbridged reported")
 			assert_true(err:find("NOT fully enforced", 1, true) ~= nil, "a rejected rule reported")
-			assert_true(err:find('nft rejected "ether saddr @authorized meta pkttype other accept"', 1, true) ~= nil,
+			assert_true(err:find('nft rejected "ether type ip meta pkttype other jump authorized_guests"', 1, true) ~= nil,
 				"and named")
 		end
 	},
@@ -517,7 +677,7 @@ return {
 			local err = with_stderr(function()
 				cmds = with_capture(function() n = gp.reconcile(spec, VAPS, {}, false) end, "redirect to")
 			end)
-			assert_eq(n, 30, "every rule but the redirect")
+			assert_eq(n, 42, "every rule but the redirect")
 			assert_not_nil(find(cmds, "guestin drop"), "guests are still blocked")
 			assert_true(err:find("NAT redirect", 1, true) ~= nil, "the missing portal answer is reported")
 		end
@@ -540,13 +700,13 @@ return {
 		end
 	},
 	{
-		name = "guestportal: set_selfrun opens the portal to other hosts, and closes it",
+		name = "guestportal: set_selfrun lets every guest through AUTHORIZED_GUESTS, and closes it",
 		fn = function()
 			local open = with_capture(function() assert_true(gp.set_selfrun(true), "applied") end)
 			assert_eq(open[1], "nft flush chain bridge openuf_guest selfrun", "flush first")
 			assert_eq(#open, 2, "one rule")
-			assert_true(open[2]:find("selfrun meta pkttype other accept", 1, true) ~= nil,
-				"other hosts only: the AP itself stays behind the portal's rules")
+			assert_true(open[2]:find("selfrun accept", 1, true) ~= nil,
+				"the firmware's ACCEPT-all; only what reaches AUTHORIZED_GUESTS gets there")
 			local closed = with_capture(function() assert_true(gp.set_selfrun(false), "closed") end)
 			assert_eq(#closed, 1, "closed: the flush only")
 			local none = with_capture(function()

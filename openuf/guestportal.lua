@@ -1,32 +1,30 @@
 --[[
-	Guest portal (Hotspot) enforcement: the controller's guest ebtables rules,
-	re-expressed in nftables, plus the HTTP answer that sends an unauthorized
-	guest to the portal. LAB-VALIDATED ONLY (2026-10-10): never run against a
-	real guest WLAN on the production APs.
+	Guest WLAN enforcement: the controller's guest ebtables rules, replayed in
+	nftables, plus the HTTP answer that sends an unauthorized guest to the
+	portal. LAB-VALIDATED ONLY: never run against a real guest WLAN on the
+	production APs.
 
 	What the controller pushes (PROTOCOL-VALIDATION.md, "Guest portal
-	(Hotspot)"): a GUESTIN chain on every guest VAP's ingress (policy DROP)
-	and a GUESTOUT chain on its egress, ~47 ebtables fragments in all, plus
-	redirector.url (the portal) and three iptables REDIRECTs for the frames
-	the ebtables rules mark. The stock firmware's own parts are the
-	AUTHORIZED_GUESTS chain -- pushed empty, the device fills it from
-	authorize-guest -- and a local HTTP/DNS answerer for the marked frames.
+	(Hotspot)"; WIRE-REFERENCE.md, "Guest WLAN rules"): for every guest WLAN,
+	portal on or off, a GUESTIN chain on each guest VAP's ingress and a
+	GUESTOUT chain on its egress. With the portal off GUESTIN's policy is
+	ACCEPT and the chains carry only the restrictions: IPv6, other broadcast
+	and multicast dropped, the restricted subnets dropped, the DNS allow-list
+	(ALLOW_DNS_SERVERS) and the walled garden. With it on the policy is DROP
+	and the portal's accepts, redirects and AUTHORIZED_GUESTS come too, plus
+	redirector.url and three iptables REDIRECTs for the frames the rules mark.
+	The stock firmware (U7LR 6.8.2 ubntbox) replays every pushed rule as is,
+	gated only on ebtables.status; it adds the members of AUTHORIZED_GUESTS
+	(from authorize-guest) and a local HTTP/DNS answerer for the marked frames.
 
-	Not a verbatim translator. parse() reads the facts the rules carry: the
-	(ip, port) pairs a guest may always reach (the portal), the ones to
-	answer locally (`-I GUESTIN ... -j REDIRECT_HTTP`), and the subnets
-	dropped either way. reconcile() builds openUF's own chains from them, in
-	the stock order:
-
-	  in:  EAPOL, portal accepts, intercepts, broadcast DHCP request, ARP,
-	       DNS -> accept; IPv6, other broadcast, multicast, restricted
-	       subnets -> drop; authorized MAC to another host -> accept;
-	       tcp 80 -> local answer; everything else -> drop
-	  out: DHCP reply, ARP -> accept; IPv6, other broadcast, multicast -> drop
-
-	After the authorized accept, a `selfrun` chain that lets every guest
-	through while the controller is unreachable (set_selfrun); with
-	selfrun_guest_mode=off the guest VAPs go down instead (inform._guest_selfrun).
+	openUF does the same: parse() translates each rule into nft, in the chain
+	and position the push gives it (-I heads the chain, -A ends it), the
+	chain's policy as its last rule, and reconcile() builds them all. A rule
+	of a shape it does not know is logged and left out. The device's own
+	parts are filled in at reconcile (see there), including a `selfrun`
+	chain that lets every guest through while the controller is unreachable
+	(set_selfrun); with selfrun_guest_mode=off the guest VAPs go down instead
+	(inform._guest_selfrun).
 
 	The walled garden ("Pre-Authorization Access") arrives in two halves, and
 	the controller splits them by what the entry looks like
@@ -34,12 +32,10 @@
 	`restricted_subnet_<n>` that parses as an IP or CIDR becomes an ebtables
 	rule, and every one that is a domain name (Guava
 	`InternetDomainName.isValid`) becomes a `dnsmasq.walled_garden.1.site.<n>.
-	{allowed,restricted}` key. parse() reads both:
+	{allowed,restricted}` key:
 
 	- the IP half as port-less `-I GUESTIN -p 0x800 --ip-dst <net> -j ACCEPT`
-	  and its `-I GUESTOUT ... --ip-src <net>` twin (spec.accept with no port,
-	  and spec.accept_out). The portal's own accepts carry a port; a garden
-	  entry does not, which is why it needed its own shape.
+	  and its `-I GUESTOUT ... --ip-src <net>` twin, replayed like any rule.
 	- the domain half as spec.wg_allowed / spec.wg_restricted, names only.
 	  Resolving them is the device's job: the firmware's `/bin/walled_action.sh`
 	  (U7LR 6.8.2) runs `nslookup` over each name twice, dedupes the IPv4
@@ -59,9 +55,11 @@
 	- A domain-only `restricted` list never arrives: the controller emits the
 	  whole `dnsmasq.walled_garden` block only when the ALLOWED set is
 	  non-empty, so restricted domains are dropped on its side (10.6.106).
-	- DNS passes for every guest. The stock firmware answers an unauthorized
-	  guest's DNS itself (dnsmasq on br0); openUF runs no resolver, and a
-	  captive-portal check needs real answers to reach the HTTP step at all.
+	- DNS that reaches REDIRECT_DNS passes on to the server the guest asked.
+	  The stock firmware answers an unauthorized guest's DNS itself (dnsmasq
+	  on br0); openUF runs no resolver, and a captive-portal check needs real
+	  answers to reach the HTTP step at all. ALLOW_DNS_SERVERS, when pushed,
+	  still comes first: a server off the list is dropped.
 	- No HTTPS answer. Marked 443 would need a certificate the client
 	  trusts; it is dropped, so the client's HTTP probe is what finds the
 	  portal.
@@ -91,6 +89,9 @@ M.NAT_TABLE    = "ip openuf_guest"
 M.MARK_HTTP    = "0x40000000"
 -- Where the NAT-redirected HTTP is answered. Not 80: uhttpd/LuCI may hold it.
 M.PORT         = 8820
+-- The shape parse() returns. A stored spec of another shape (an older
+-- openUF's) is not rebuilt from: inform asks the controller to push again.
+M.SPEC_VERSION = 2
 
 -- Names per list the garden will resolve. Each one costs two blocking
 -- nslookups, and a blackholed resolver takes 5 s per lookup (musl's res_msend
@@ -145,61 +146,14 @@ function M.is_hostname(s)
 	return last ~= nil and last:match("^%d+$") == nil
 end
 
--- The fixed skeleton of the guest ruleset: chain declarations and rules the
--- chains above re-create by construction. %S+ stands for a VAP name.
-local SKELETON = {
-	"^%-t nat %-N GUESTIN %-P DROP$",
-	"^%-t nat %-N GUESTOUT %-P ACCEPT$",
-	"^%-t nat %-A POSTROUTING %-%-out%-interface %S+ %-j GUESTOUT$",
-	"^%-t nat %-A GUESTIN %-%-in%-interface %S+ %-%-proto 0x888e %-j ACCEPT$",
-	"^%-t nat %-A GUESTIN %-p 0x800 %-%-pkttype%-type broadcast %-%-ip%-proto 17 %-%-ip%-sport 68 %-%-ip%-dport 67 %-j ACCEPT$",
-	"^%-t nat %-A GUESTIN %-p arp %-j ACCEPT$",
-	"^%-t nat %-N GUEST_DNS %-P DROP$",
-	"^%-t nat %-A GUESTIN %-p 0x800 %-%-ip%-proto 17 %-%-ip%-dport 53 %-j GUEST_DNS$",
-	"^%-t nat %-A GUESTIN %-p 0x800 %-%-ip%-proto 6 %-%-ip%-dport 53 %-j GUEST_DNS$",
-	"^%-t nat %-A GUESTIN %-p 0x86dd %-j DROP$",
-	"^%-t nat %-A GUESTIN %-%-pkttype%-type broadcast %-j DROP$",
-	"^%-t nat %-A GUESTOUT %-p 0x800 %-%-pkttype%-type broadcast %-%-ip%-proto 17 %-%-ip%-sport 67 %-%-ip%-dport 68 %-j ACCEPT$",
-	"^%-t nat %-A GUESTOUT %-p arp %-j ACCEPT$",
-	"^%-t nat %-A GUESTOUT %-p 0x86dd %-j DROP$",
-	"^%-t nat %-A GUESTOUT %-%-pkttype%-type broadcast %-j DROP$",
-	"^%-t nat %-N CAPTIVE_PORTAL %-P RETURN$",
-	"^%-t nat %-A GUESTIN %-p 0x800 %-%-ip%-proto 6 %-%-ip%-dport 443 %-j CAPTIVE_PORTAL$",
-	"^%-t nat %-N REDIRECT_HTTP$",
-	"^%-t nat %-A REDIRECT_HTTP %-j mark %-%-mark%-or 0x40000000 %-%-mark%-target CONTINUE$",
-	"^%-t nat %-A REDIRECT_HTTP %-j redirect$",
-	"^%-t nat %-N REDIRECT_HTTPS$",
-	"^%-t nat %-A REDIRECT_HTTPS %-j mark %-%-mark%-or 0x80000000 %-%-mark%-target CONTINUE$",
-	"^%-t nat %-A REDIRECT_HTTPS %-j redirect$",
-	"^%-t nat %-N AUTHORIZED_GUESTS %-P RETURN$",
-	"^%-t nat %-A GUESTIN %-p 0x800 %-%-pkttype%-type otherhost %-j AUTHORIZED_GUESTS$",
-	"^%-t nat %-A GUESTIN %-p 0x800 %-%-ip%-proto 6 %-%-ip%-dport 80 %-j REDIRECT_HTTP$",
-	"^%-t nat %-A GUESTIN %-p 0x800 %-%-ip%-proto 6 %-%-ip%-dport 443 %-j REDIRECT_HTTPS$",
-	"^%-t nat %-N REDIRECT_DNS$",
-	"^%-t nat %-A REDIRECT_DNS %-j mark %-%-mark%-or 0x40000000 %-%-mark%-target CONTINUE$",
-	"^%-t nat %-A REDIRECT_DNS %-j redirect$",
-	"^%-t nat %-A GUEST_DNS %-p 0x800 %-%-ip%-proto 17 %-%-ip%-dport 53 %-j AUTHORIZED_GUESTS$",
-	"^%-t nat %-A GUEST_DNS %-p 0x800 %-%-ip%-proto 6 %-%-ip%-dport 53 %-j AUTHORIZED_GUESTS$",
-	"^%-t nat %-A GUEST_DNS %-p 0x800 %-%-ip%-proto 17 %-%-ip%-dport 53 %-j REDIRECT_DNS$",
-	"^%-t nat %-A GUEST_DNS %-p 0x800 %-%-ip%-proto 6 %-%-ip%-dport 53 %-j REDIRECT_DNS$",
-	-- The domain half of the walled garden: the chains walled_action.sh fills
-	-- from the dnsmasq.walled_garden keys, and the jumps into them. openUF
-	-- resolves the names itself and emits the rules inline, so the
-	-- declarations carry nothing of their own -- but they must be known, or
-	-- every push with a garden domain in it is reported as unrecognised.
-	"^%-t nat %-N ALLOWED_DOMAIN_IN %-P RETURN$",
-	"^%-t nat %-I GUESTIN %-p 0x800 %-j ALLOWED_DOMAIN_IN$",
-	"^%-t nat %-N ALLOWED_DOMAIN_OUT %-P RETURN$",
-	"^%-t nat %-I GUESTOUT %-p 0x800 %-j ALLOWED_DOMAIN_OUT$",
-	"^%-t nat %-N RESTRICTED_DOMAIN_IN %-P RETURN$",
-	"^%-t nat %-A GUESTIN %-p 0x800 %-j RESTRICTED_DOMAIN_IN$",
-}
+local valid_ifname = util.valid_ifname
 
 -- Chains only the guest ruleset uses: a rule naming one of them is the
--- portal's, whether or not parse() knows its shape.
+-- guest ruleset's, whether or not translate() knows its shape.
 local GUEST_CHAINS = {"GUESTIN", "GUESTOUT", "GUEST_DNS", "CAPTIVE_PORTAL",
 	"REDIRECT_HTTP", "REDIRECT_HTTPS", "REDIRECT_DNS", "AUTHORIZED_GUESTS",
-	"ALLOWED_DOMAIN_IN", "ALLOWED_DOMAIN_OUT", "RESTRICTED_DOMAIN_IN"}
+	"ALLOWED_DOMAIN_IN", "ALLOWED_DOMAIN_OUT", "RESTRICTED_DOMAIN_IN",
+	"ALLOW_DNS_SERVERS"}
 
 -- Whether an ebtables fragment belongs to the guest ruleset (l2guard leaves
 -- these to this module rather than reporting them as unrecognised).
@@ -211,68 +165,132 @@ function M.is_guest_rule(v)
 	return false
 end
 
--- One guest-ruleset fragment into spec. Returns false when the shape is
--- not known.
-local function classify(v, spec)
-	local dev = v:match("^%-t nat %-A PREROUTING %-%-in%-interface (%S+) %-j GUESTIN$")
-	if dev then
-		spec.devs[#spec.devs + 1] = dev
-		return true
+-- The chains whose content is the device's own: the firmware answers the
+-- frames they mark itself (see reconcile). Their pushed mark/redirect pair is
+-- recognised and not stored.
+local OWN = {REDIRECT_HTTP = true, REDIRECT_HTTPS = true, REDIRECT_DNS = true}
+
+local PROTO = {["0x800"] = "ip", ["0x0800"] = "ip", IPv4 = "ip", ["0x806"] = "arp",
+	["0x0806"] = "arp", ARP = "arp", arp = "arp", ["0x86dd"] = "ip6", IPv6 = "ip6",
+	["0x888e"] = "0x888e"}
+local PKTTYPE = {broadcast = "broadcast", multicast = "multicast", host = "host",
+	otherhost = "other"}
+local L4 = {["1"] = "icmp", ["6"] = "tcp", ["17"] = "udp"}
+local ARPOP = {Request = "request", Reply = "reply", ["1"] = "request", ["2"] = "reply"}
+local VERDICT = {ACCEPT = "accept", DROP = "drop", RETURN = "return"}
+
+local function port_expr(s)
+	local a, b = s:match("^(%d+):(%d+)$")
+	if a then
+		if is_port(a) and is_port(b) and tonumber(a) <= tonumber(b) then return a .. "-" .. b end
+		return nil
 	end
-	for _, p in ipairs(SKELETON) do
-		if v:match(p) then return true end
-	end
-	local port, ip = v:match("^%-t nat %-A GUESTIN %-p 0x800 %-%-ip%-proto 6 %-%-ip%-dport (%d+) %-%-ip%-dst (%S+) %-j ACCEPT$")
-	if not port then
-		ip, port = v:match("^%-t nat %-I GUESTIN %-p 0x800 %-%-ip%-dst (%S+) %-%-ip%-proto 6 %-%-ip%-dport (%d+) %-j ACCEPT$")
-	end
-	if port then
-		if not (is_ipv4(ip) and is_port(port)) then return false end
-		spec.accept[#spec.accept + 1] = {ip = ip, port = tonumber(port)}
-		return true
-	end
-	ip, port = v:match("^%-t nat %-I GUESTIN %-p 0x800 %-%-ip%-dst (%S+) %-%-ip%-proto 6 %-%-ip%-dport (%d+) %-j REDIRECT_HTTP$")
-	if ip then
-		if not (is_ipv4(ip) and is_port(port)) then return false end
-		spec.intercept[#spec.intercept + 1] = {ip = ip, port = tonumber(port)}
-		return true
-	end
-	-- The IP half of the walled garden: no port, and both directions.
-	local net = v:match("^%-t nat %-I GUESTIN %-p 0x800 %-%-ip%-dst (%S+) %-j ACCEPT$")
-	if net then
-		if not is_cidr(net) then return false end
-		spec.accept[#spec.accept + 1] = {ip = net}
-		return true
-	end
-	net = v:match("^%-t nat %-I GUESTOUT %-p 0x800 %-%-ip%-src (%S+) %-j ACCEPT$")
-	if net then
-		if not is_cidr(net) then return false end
-		spec.accept_out[#spec.accept_out + 1] = net
-		return true
-	end
-	local chain
-	chain, net = v:match("^%-t nat %-A (GUEST[IO][NU]T?) %-p 0x800 %-%-ip%-dst (%S+) %-j DROP$")
-	if chain == "GUESTIN" or chain == "GUESTOUT" then
-		if not is_cidr(net) then return false end
-		local list = chain == "GUESTIN" and spec.restrict or spec.restrict_out
-		list[#list + 1] = net
-		return true
-	end
-	return false
+	return is_port(s) and s or nil
 end
 
--- The portal as pushed, or nil when the blob does not say (no
--- redirector.status: a partial push). enabled is false when the portal is
--- off, or on but without the facts to enforce it (no URL, no GUESTIN hook).
+-- One `-t nat -A|-I <chain> <match>... -j <target>` as (chain, op, nft rule
+-- body), or nil when any part of it is a shape openUF does not translate.
+-- devs: the VAPs hooked into GUESTIN (an --in-interface match names one of
+-- them, and every guest VAP is in that chain already). declared: the chains
+-- the push declares, the only valid jump targets.
+local function translate(v, devs, declared)
+	local op, chain, rest = v:match("^%-t nat %-([AI]) ([%w_]+) (.+)$")
+	if not op or not declared[chain] then return nil end
+	local tok = {}
+	for t in rest:gmatch("%S+") do tok[#tok + 1] = t end
+	local f, i = {}, 1
+	while i <= #tok do
+		local k, a = tok[i], tok[i + 1]
+		if a == nil then return nil end
+		if k == "-j" then
+			f.target, f.topts = a, {}
+			for j = i + 2, #tok do f.topts[#f.topts + 1] = tok[j] end
+			break
+		elseif k == "-p" or k == "--proto" then
+			f.proto = PROTO[a]
+			if not f.proto then
+				local n = a:match("^0x(%x%x%x%x)$")
+				if not (n and tonumber(n, 16) >= 0x600) then return nil end
+				f.proto = "0x" .. n:lower()
+			end
+		elseif k == "--in-interface" or k == "-i" then
+			if not devs[a] then return nil end
+		elseif k == "--pkttype-type" then
+			f.pkttype = PKTTYPE[a]
+			if not f.pkttype then return nil end
+		elseif k == "--ip-proto" then
+			local n = tonumber(a)
+			if not (a:match("^%d+$") and n <= 255) then return nil end
+			f.l4 = L4[a] or a
+		elseif k == "--ip-sport" or k == "--ip-dport" then
+			local p = port_expr(a)
+			if not p then return nil end
+			f[k == "--ip-sport" and "sport" or "dport"] = p
+		elseif k == "--ip-src" or k == "--ip-dst" then
+			if not is_cidr(a) then return nil end
+			f[k == "--ip-src" and "saddr" or "daddr"] = a
+		elseif k == "--arp-opcode" then
+			f.arpop = ARPOP[a]
+			if not f.arpop then return nil end
+		else
+			return nil
+		end
+		i = i + 2
+	end
+	if not f.target then return nil end
+	if (f.l4 or f.saddr or f.daddr) and f.proto ~= "ip" then return nil end
+	if (f.sport or f.dport) and f.l4 ~= "tcp" and f.l4 ~= "udp" then return nil end
+	if f.arpop and f.proto ~= "arp" then return nil end
+	local p = {}
+	if f.proto then p[#p + 1] = "ether type " .. f.proto end
+	if f.pkttype then p[#p + 1] = "meta pkttype " .. f.pkttype end
+	if f.saddr then p[#p + 1] = "ip saddr " .. f.saddr end
+	if f.daddr then p[#p + 1] = "ip daddr " .. f.daddr end
+	if f.l4 and not (f.sport or f.dport) then p[#p + 1] = "ip protocol " .. f.l4 end
+	if f.sport then p[#p + 1] = f.l4 .. " sport " .. f.sport end
+	if f.dport then p[#p + 1] = f.l4 .. " dport " .. f.dport end
+	if f.arpop then p[#p + 1] = "arp operation " .. f.arpop end
+	if VERDICT[f.target] and #f.topts == 0 then
+		p[#p + 1] = VERDICT[f.target]
+	elseif declared[f.target] and #f.topts == 0 then
+		p[#p + 1] = "jump " .. f.target:lower()
+	else
+		return nil
+	end
+	return chain, op, table.concat(p, " ")
+end
+
+-- A pushed rule inside one of the OWN chains: the controller's mark and its
+-- redirect, nothing else.
+local function own_rule(v)
+	local c, mark = v:match("^%-t nat %-A ([%w_]+) %-j mark %-%-mark%-or (0x%x+) %-%-mark%-target CONTINUE$")
+	if c then return OWN[c] and #mark <= 10 end
+	c = v:match("^%-t nat %-A ([%w_]+) %-j redirect$")
+	return c ~= nil and OWN[c] == true
+end
+
+-- The guest ruleset as pushed, or nil when the blob does not say (no
+-- redirector.status: a partial push). The controller pushes it for every
+-- guest WLAN, with the portal on or off: GUESTIN with policy DROP and the
+-- portal's chains when it is on, policy ACCEPT and only the restrictions
+-- (IPv6, broadcast, multicast, restricted subnets, the DNS allow-list, the
+-- walled garden) when it is off (10.6.106 lab captures). Every rule is kept in
+-- the chain and position the push gives it (-I heads the chain, -A ends it);
+-- the chain's policy becomes its last rule.
+--   enabled: there is a guest VAP hooked into GUESTIN, so something to enforce
+--   portal:  the portal is on (redirector.status, a URL), so the HTTP answer
+--            runs, guests report `authorized`, and selfrun applies
+--   chains:  {{name =, policy = "accept"|"drop"|nil, rules = {nft body, ...},
+--            own = true for REDIRECT_*}, ...} in declaration order
 function M.parse(sys_raw)
 	if type(sys_raw) ~= "string" then return nil end
-	local spec = {enabled = false, devs = {}, accept = {}, accept_out = {},
-		intercept = {}, restrict = {}, restrict_out = {},
-		wg_allowed = {}, wg_restricted = {}, unknown = {}}
+	local spec = {v = M.SPEC_VERSION, enabled = false, portal = false, devs = {},
+		chains = {}, wg_allowed = {}, wg_restricted = {}, unknown = {}}
 	local status, wg_status
 	local wg_rows = {allowed = {}, restricted = {}}
-	for line in (sys_raw .. "\n"):gmatch("([^\n]*)\n") do
-		local k, v = line:match("^([^=]+)=(.*)$")
+	local rules = {}
+	-- One pattern per line: the key up to the first '=', the value to the end.
+	for k, v in (sys_raw .. "\n"):gmatch("([^\n=]+)=([^\n]*)\n") do
 		if k == "redirector.status" then
 			status = v
 		elseif k == "redirector.url" then
@@ -280,9 +298,9 @@ function M.parse(sys_raw)
 			if v:match("^https?://[%w%.%-:%[%]]+[%S]*$") and not v:find("[%c\"<>\\]") then
 				spec.url = v
 			end
-		elseif k and k:match("^ebtables%.%d+%.cmd$") and M.is_guest_rule(v) then
-			if not classify(v, spec) then spec.unknown[#spec.unknown + 1] = v end
-		elseif k and k:match("^dnsmasq%.walled_garden%.%d+%.") then
+		elseif k:find("^ebtables%.%d+%.cmd$") and M.is_guest_rule(v) then
+			rules[#rules + 1] = {n = tonumber(k:match("%d+")), v = v}
+		elseif k:find("^dnsmasq%.walled_garden%.%d+%.") then
 			local g, n, which = k:match("^dnsmasq%.walled_garden%.(%d+)%.site%.(%d+)%.(%a+)$")
 			if g and wg_rows[which] then
 				local rows = wg_rows[which]
@@ -293,18 +311,74 @@ function M.parse(sys_raw)
 			end
 		end
 	end
+	-- ebtables runs them in index order; the blob is not promised to be.
+	table.sort(rules, function(a, b) return a.n < b.n end)
+
+	-- First the declarations and the hooks, so a jump can be checked.
+	local declared, by_name, devs, rest = {}, {}, {}, {}
+	for _, r in ipairs(rules) do
+		local v = r.v
+		local name, pol = v:match("^%-t nat %-N ([%w_]+)%s*(.*)$")
+		local dev = v:match("^%-t nat %-A PREROUTING %-%-in%-interface (%S+) %-j GUESTIN$")
+		local odev = v:match("^%-t nat %-A POSTROUTING %-%-out%-interface (%S+) %-j GUESTOUT$")
+		if name then
+			local policy = pol:match("^%-P (%u+)$")
+			-- Only GUEST_CHAINS names get here, so none is one of reconcile's own.
+			if (pol ~= "" and not (policy and VERDICT[policy])) or by_name[name] then
+				spec.unknown[#spec.unknown + 1] = v
+			else
+				declared[name] = true
+				-- ebtables' own default for a new chain is ACCEPT.
+				local c = {name = name:lower(), policy = VERDICT[policy or "ACCEPT"],
+					rules = {}, head = {}, own = OWN[name] or nil}
+				if c.policy == "return" then c.policy = nil end
+				by_name[name] = c
+				spec.chains[#spec.chains + 1] = c
+			end
+		elseif dev then
+			if valid_ifname(dev) then
+				if not devs[dev] then spec.devs[#spec.devs + 1] = dev end
+				devs[dev] = true
+			else
+				spec.unknown[#spec.unknown + 1] = v
+			end
+		elseif not (odev and valid_ifname(odev)) then
+			rest[#rest + 1] = v
+		end
+	end
+	for _, v in ipairs(rest) do
+		local chain, op, body = translate(v, devs, declared)
+		if chain and OWN[chain] then
+			-- Only the mark and the redirect belong in these.
+			spec.unknown[#spec.unknown + 1] = v
+		elseif chain then
+			local c = by_name[chain]
+			if op == "I" then c.head[#c.head + 1] = body else c.rules[#c.rules + 1] = body end
+		elseif not own_rule(v) then
+			spec.unknown[#spec.unknown + 1] = v
+		end
+	end
+	-- -I puts a rule at the head of the chain as it stands, so the last one
+	-- inserted comes first.
+	for _, c in ipairs(spec.chains) do
+		local out = {}
+		for j = #c.head, 1, -1 do out[#out + 1] = c.head[j] end
+		for _, b in ipairs(c.rules) do out[#out + 1] = b end
+		c.rules, c.head = out, nil
+	end
+
 	-- The garden's domain half, in push order (the controller iterates a Java
 	-- Set, so its own order is arbitrary and the index is all there is), with
 	-- the two lists indexed independently from 1.
 	if wg_status == "enabled" then
 		for _, which in ipairs({"allowed", "restricted"}) do
-			local rows = wg_rows[which]
-			table.sort(rows, function(a, b)
+			local wrows = wg_rows[which]
+			table.sort(wrows, function(a, b)
 				if a.g ~= b.g then return a.g < b.g end
 				return a.n < b.n
 			end)
 			local out, seen = {}, {}
-			for _, r in ipairs(rows) do
+			for _, r in ipairs(wrows) do
 				if not M.is_hostname(r.name) then
 					io.stderr:write("guestportal: ignoring malformed walled-garden site "
 						.. ("%q"):format(tostring(r.name)) .. "\n")
@@ -323,13 +397,13 @@ function M.parse(sys_raw)
 		end
 	end
 	if status == nil then return nil end
-	spec.enabled = (status == "enabled" and spec.url ~= nil and #spec.devs > 0)
+	spec.enabled = #spec.devs > 0 and declared.GUESTIN == true
+	spec.portal = spec.enabled and status == "enabled" and spec.url ~= nil
+		and declared.REDIRECT_HTTP == true
 	return spec
 end
 
 -- ─── Apply ───────────────────────────────────────────────────────────────────
-
-local valid_ifname = util.valid_ifname
 
 local is_mac = util.is_mac
 
@@ -473,8 +547,7 @@ local function authorized_stmt(macs)
 	if #list == 0 then return nil end
 	return "add element " .. M.BRIDGE_TABLE .. " authorized { " .. table.concat(list, ", ") .. " }"
 end
-
-local SELFRUN_RULE = "add rule %s selfrun meta pkttype other accept"
+local SELFRUN_RULE = "add rule %s selfrun accept"
 
 -- Refill the authorized set from macs (a list), flush and refill in one
 -- transaction: an authorized guest is never dropped in between. False when
@@ -485,24 +558,32 @@ function M.set_authorized(macs)
 		.. (add and add .. "\n" or ""), M._exec, true)
 end
 
--- selfrun_guest_mode=pass while the controller is unreachable (the firmware's
--- AUTHORIZED_GUESTS ACCEPT-all): every guest
--- is let through as an authorized one would be (to other hosts only, and
--- still not into the restricted subnets), since nobody can log in to the
--- portal meanwhile. An empty chain otherwise. Refreshed in place.
+-- selfrun_guest_mode=pass while the controller is unreachable: the firmware
+-- appends an ACCEPT-all to AUTHORIZED_GUESTS, so every guest is let through
+-- as an authorized one would be (still not into the restricted subnets),
+-- since nobody can log in to the portal meanwhile. An empty chain otherwise.
+-- Refreshed in place.
 function M.set_selfrun(pass)
 	return util.nft_run("flush chain " .. M.BRIDGE_TABLE .. " selfrun\n"
 		.. (pass and SELFRUN_RULE:format(M.BRIDGE_TABLE) .. "\n" or ""), M._exec, true)
 end
 
--- Rebuild both tables for spec on these VAPs ({ifname=, bridge_mac=}), with
--- macs authorized and selfrun (see set_selfrun) applied, and garden
+-- Rebuild both tables for spec (parse) on these VAPs ({ifname=, bridge_mac=}),
+-- with macs authorized, selfrun (see set_selfrun) applied, and garden
 -- ({allowed = {ip, ...}, restricted = {ip, ...}}, the resolved domain half of
--- the walled garden) enforced. Returns the number of rules installed (0,
--- tables gone, when there is nothing to enforce or nothing to enforce it on).
+-- the walled garden) enforced. Every pushed chain is built with its rules in
+-- push order; the device fills its own parts as the firmware does:
+--   AUTHORIZED_GUESTS     the authorized set, then the selfrun chain
+--   ALLOWED_DOMAIN_IN/OUT the garden's resolved addresses, accepted
+--   RESTRICTED_DOMAIN_IN  the restricted ones, dropped
+--   REDIRECT_HTTP         the HTTP answer: to the bridge's own stack, marked
+--   REDIRECT_HTTPS        dropped (no certificate a client would trust)
+--   REDIRECT_DNS          accepted on to the server asked (no local resolver)
+-- Returns the number of rules installed (0, tables gone, when there is
+-- nothing to enforce or nothing to enforce it on).
 function M.reconcile(spec, vaps, macs, selfrun, garden)
 	local tables = {M.BRIDGE_TABLE, M.NAT_TABLE}
-	if type(spec) ~= "table" or not spec.enabled then
+	if type(spec) ~= "table" or not spec.enabled or type(spec.chains) ~= "table" then
 		util.nft_apply(tables, nil, M._exec)
 		return 0
 	end
@@ -523,77 +604,52 @@ function M.reconcile(spec, vaps, macs, selfrun, garden)
 	end
 	local T = M.BRIDGE_TABLE
 	local set = "{ " .. table.concat(names, ", ") .. " }"
-
-	local rules = {
-		{"pre",  "iifname " .. set .. " jump guestin"},
-		{"post", "oifname " .. set .. " jump guestout"},
-		{"guestin", "ether type 0x888e accept"},
-	}
-	local function add(chain, rule) rules[#rules + 1] = {chain, rule} end
 	garden = type(garden) == "table" and garden or {}
-	-- The controller inserts these at the top (-I): ahead of every drop.
-	for _, a in ipairs(spec.intercept) do
-		add("guestin", "ip daddr " .. a.ip .. " tcp dport " .. a.port .. " jump redirect_http")
-	end
-	-- ALLOWED_DOMAIN_IN, inserted above the garden's IP accepts.
-	for _, ip in ipairs(garden.allowed or {}) do
-		add("guestin", "ip daddr " .. ip .. " accept")
-	end
-	-- The portal's own accepts carry a port; a walled-garden IP entry does not.
-	for _, a in ipairs(spec.accept) do
-		add("guestin", "ip daddr " .. a.ip
-			.. (a.port and (" tcp dport " .. a.port) or "") .. " accept")
-	end
-	add("guestin", "meta pkttype broadcast udp sport 68 udp dport 67 accept")
-	add("guestin", "ether type arp accept")
-	add("guestin", "ether type ip udp dport 53 accept")
-	add("guestin", "ether type ip tcp dport 53 accept")
-	add("guestin", "ether type ip6 drop")
-	add("guestin", "meta pkttype broadcast drop")
-	-- RESTRICTED_DOMAIN_IN: a drop among the restricted-subnet drops, so like
-	-- them it holds for an authorized guest too.
-	for _, ip in ipairs(garden.restricted or {}) do
-		add("guestin", "ip daddr " .. ip .. " drop")
-	end
-	for _, net in ipairs(spec.restrict) do
-		add("guestin", "ip daddr " .. net .. " drop")
-	end
-	-- AUTHORIZED_GUESTS: --pkttype-type otherhost, i.e. not to the AP itself.
-	add("guestin", "ether saddr @authorized meta pkttype other accept")
-	add("guestin", "jump selfrun")
-	add("guestin", "tcp dport 80 jump redirect_http")
-	add("guestin", "drop")
-	add("redirect_http", "meta mark set meta mark or " .. M.MARK_HTTP)
-	for _, v in ipairs(redirect) do
-		add("redirect_http", 'iifname "' .. v.ifname .. '" ether daddr set ' .. v.bridge_mac:lower()
-			.. " meta pkttype set host accept")
-	end
-	add("redirect_http", "drop")
-	-- ALLOWED_DOMAIN_OUT and the garden's IP accepts, both by source address
-	-- and both inserted at the top of GUESTOUT by the controller.
-	for _, ip in ipairs(garden.allowed or {}) do
-		add("guestout", "ip saddr " .. ip .. " accept")
-	end
-	for _, net in ipairs(spec.accept_out or {}) do
-		add("guestout", "ip saddr " .. net .. " accept")
-	end
-	add("guestout", "meta pkttype broadcast udp sport 67 udp dport 68 accept")
-	add("guestout", "ether type arp accept")
-	add("guestout", "ether type ip6 drop")
-	add("guestout", "meta pkttype broadcast drop")
-	for _, net in ipairs(spec.restrict_out) do
-		add("guestout", "ip daddr " .. net .. " drop")
-	end
 
 	local stmts = {
 		"add set " .. T .. " authorized { type ether_addr; }",
 		"add chain " .. T .. " pre { type filter hook prerouting priority -300; policy accept; }",
 		"add chain " .. T .. " post { type filter hook postrouting priority 0; policy accept; }",
-		"add chain " .. T .. " guestin",
-		"add chain " .. T .. " guestout",
-		"add chain " .. T .. " redirect_http",
 		"add chain " .. T .. " selfrun",
 	}
+	local have, answers = {}, false
+	for _, c in ipairs(spec.chains) do
+		stmts[#stmts + 1] = "add chain " .. T .. " " .. c.name
+		have[c.name] = true
+	end
+	local rules = {{"pre", "iifname " .. set .. " jump guestin"}}
+	if have.guestout then rules[#rules + 1] = {"post", "oifname " .. set .. " jump guestout"} end
+	local function add(chain, rule) rules[#rules + 1] = {chain, rule} end
+	for _, c in ipairs(spec.chains) do
+		local n = c.name
+		if n == "redirect_http" then
+			answers = true
+			add(n, "meta mark set meta mark or " .. M.MARK_HTTP)
+			for _, v in ipairs(redirect) do
+				add(n, 'iifname "' .. v.ifname .. '" ether daddr set ' .. v.bridge_mac:lower()
+					.. " meta pkttype set host accept")
+			end
+			add(n, "drop")
+		elseif n == "redirect_https" then
+			add(n, "drop")
+		elseif n == "redirect_dns" then
+			add(n, "accept")
+		else
+			for _, body in ipairs(c.rules or {}) do add(n, body) end
+			if n == "authorized_guests" then
+				add(n, "ether saddr @authorized accept")
+				add(n, "jump selfrun")
+			elseif n == "allowed_domain_in" then
+				for _, ip in ipairs(garden.allowed or {}) do add(n, "ip daddr " .. ip .. " accept") end
+			elseif n == "allowed_domain_out" then
+				for _, ip in ipairs(garden.allowed or {}) do add(n, "ip saddr " .. ip .. " accept") end
+			elseif n == "restricted_domain_in" then
+				for _, ip in ipairs(garden.restricted or {}) do add(n, "ip daddr " .. ip .. " drop") end
+			end
+			if c.policy == "accept" or c.policy == "drop" then add(n, c.policy) end
+		end
+	end
+
 	local first = #stmts + 1
 	for _, r in ipairs(rules) do
 		stmts[#stmts + 1] = "add rule " .. T .. " " .. r[1] .. " " .. r[2]
@@ -602,9 +658,14 @@ function M.reconcile(spec, vaps, macs, selfrun, garden)
 	stmts[#stmts + 1] = authorized_stmt(macs)
 	if selfrun then stmts[#stmts + 1] = SELFRUN_RULE:format(T) end
 	-- The marked frames reach the bridge's own stack; send them to M.PORT.
-	stmts[#stmts + 1] = "add chain " .. M.NAT_TABLE .. " pre { type nat hook prerouting priority -101; }"
-	stmts[#stmts + 1] = "add rule " .. M.NAT_TABLE .. " pre meta mark and 0xc0000000 == " .. M.MARK_HTTP
-		.. " meta l4proto tcp redirect to :" .. M.PORT
+	if answers then
+		stmts[#stmts + 1] = "add chain " .. M.NAT_TABLE .. " pre { type nat hook prerouting priority -101; }"
+		stmts[#stmts + 1] = "add rule " .. M.NAT_TABLE .. " pre meta mark and 0xc0000000 == " .. M.MARK_HTTP
+			.. " meta l4proto tcp redirect to :" .. M.PORT
+	else
+		-- No portal: nothing to answer, so no NAT table (in the same run).
+		stmts[#stmts + 1] = "delete table " .. M.NAT_TABLE
+	end
 	local _, bad = util.nft_apply(tables, stmts, M._exec)
 
 	local n, failed = 0, 0
@@ -618,17 +679,19 @@ function M.reconcile(spec, vaps, macs, selfrun, garden)
 	end
 	if failed > 0 then
 		io.stderr:write("openuf: guestportal: " .. failed .. " rule(s) not installed; iifname/oifname in "
-			.. "the bridge family need kmod-nft-bridge. The guest portal is NOT fully enforced.\n")
+			.. "the bridge family need kmod-nft-bridge. The guest restrictions are NOT fully enforced.\n")
 	end
-	if bad[#stmts] then
-		io.stderr:write("openuf: guestportal: nft rejected the NAT redirect (kmod-nft-nat?). "
-			.. "Guests stay blocked but are not shown the portal.\n")
-	else
-		n = n + 1
-	end
-	if #redirect < #names then
-		io.stderr:write("openuf: guestportal: " .. (#names - #redirect) .. " guest interface(s) not "
-			.. "bridged; their guests are blocked but not shown the portal\n")
+	if answers then
+		if bad[#stmts] then
+			io.stderr:write("openuf: guestportal: nft rejected the NAT redirect (kmod-nft-nat?). "
+				.. "Guests stay blocked but are not shown the portal.\n")
+		else
+			n = n + 1
+		end
+		if #redirect < #names then
+			io.stderr:write("openuf: guestportal: " .. (#names - #redirect) .. " guest interface(s) not "
+				.. "bridged; their guests are blocked but not shown the portal\n")
+		end
 	end
 	return n
 end

@@ -945,8 +945,10 @@ return {
 			-- Without it the controller refuses every portal login on this AP
 			-- ("Missing Guest Token in AP[..] during guest authorization").
 			local tok = string.rep("ab", 16)
-			local on = build({st = {guest_portal = {enabled = true}, guest_token = tok}})
+			local on = build({st = {guest_portal = {enabled = true, portal = true}, guest_token = tok}})
 			assert_eq(on.guest_token, tok, "portal on")
+			local rules = build({st = {guest_portal = {enabled = true, portal = false}, guest_token = tok}})
+			assert_eq(rules.guest_token, nil, "guest rules without the portal: not reported")
 			local off = build({st = {guest_token = tok}})
 			assert_eq(off.guest_token, nil, "portal off: not reported")
 		end

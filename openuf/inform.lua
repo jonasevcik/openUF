@@ -2273,7 +2273,7 @@ function M.build_json(st, cfg, ufhw)
 		-- Guest portal: the controller refuses to authorize a guest on an AP
 		-- that reported no guest_token ("Missing Guest Token in AP[..]
 		-- during guest authorization"). Only while the portal is on.
-		guest_token      = (type(st.guest_portal) == "table" and st.guest_portal.enabled)
+		guest_token      = (type(st.guest_portal) == "table" and st.guest_portal.portal)
 			and st.guest_token or nil,
 		-- Real devices report this under the hyphenated key "system-stats"
 		-- with {cpu, mem, uptime} as percentage/uptime strings -- confirmed
@@ -4689,7 +4689,8 @@ function M.handle_response(json_str, st, cfg)
 			-- Which WLANs a station must pass the guest portal on. Every
 			-- system_cfg lists every WLAN and redirector.status, so this
 			-- replaces the record outright.
-			st.guest_wlans = M._guest_wlans(vap_table, sys_raw)
+			local guest_ids
+			st.guest_wlans, guest_ids = M._guest_wlans(vap_table, sys_raw)
 
 			-- The switch.* block and, on DSA, the socket the uplink cable is
 			-- in: both the port-VLAN set below and the switch pass after the
@@ -4873,7 +4874,7 @@ function M.handle_response(json_str, st, cfg)
 			-- the WiFi pass for the same reason; _guest_resync covers a
 			-- guest VAP whose netdev is not up yet.
 			if M._guestportal then
-				local ok_gp, err_gp = pcall(M._guest_apply_push, sys_raw, st)
+				local ok_gp, err_gp = pcall(M._guest_apply_push, sys_raw, st, guest_ids)
 				if not ok_gp then
 					io.stderr:write("inform: guestportal: " .. tostring(err_gp) .. "\n")
 				end
@@ -5161,19 +5162,25 @@ end
 M.GUEST_LEDGER_MAX = 512
 
 -- Set of wlanconf ids (vap.wlanconf_id) on which stations must pass the
--- portal: guest WLANs while redirector.status=enabled. Without the portal a
--- guest WLAN is only isolated, and the controller does not check
--- `authorized` there.
+-- portal: guest WLANs while redirector.status=enabled. Without the portal the
+-- controller does not check `authorized` there. Second, the sorted list of
+-- every guest WLAN's id, portal or not: the WLANs the guest rules hold.
 function M._guest_wlans(vap_table, sys_raw)
-	local out = {}
+	local out, all, seen = {}, {}, {}
+	for _, vap in ipairs(vap_table or {}) do
+		local id = vap.is_guest and vap.wlanconf_id
+		if id and not seen[id] then
+			seen[id] = true
+			all[#all + 1] = id
+		end
+	end
+	table.sort(all)
 	if type(sys_raw) ~= "string"
 			or not ("\n" .. sys_raw .. "\n"):find("\nredirector%.status=enabled\n") then
-		return out
+		return out, all
 	end
-	for _, vap in ipairs(vap_table or {}) do
-		if vap.is_guest and vap.wlanconf_id then out[vap.wlanconf_id] = true end
-	end
-	return out
+	for _, id in ipairs(all) do out[id] = true end
+	return out, all
 end
 
 -- Record or drop one guest authorization. A malformed MAC is ignored.
@@ -5319,11 +5326,16 @@ function M._guest_macs(st)
 	return out
 end
 
--- The portal WLANs' live netdevs, each with its SSID and bridge MAC.
+-- The guest WLANs' live netdevs (the push's spec.wlans), each with its SSID
+-- and bridge MAC.
 function M._guest_vaps(st)
 	local ufuci = M._ucihelper
 	if not (ufuci and ufuci.wlanconf_ifnames) then return {} end
-	local ok, vaps = pcall(ufuci.wlanconf_ifnames, st.guest_wlans)
+	local spec, ids = st.guest_portal, {}
+	for _, id in ipairs(type(spec) == "table" and type(spec.wlans) == "table" and spec.wlans or {}) do
+		ids[id] = true
+	end
+	local ok, vaps = pcall(ufuci.wlanconf_ifnames, ids)
 	if not ok or type(vaps) ~= "table" then return {} end
 	for _, v in ipairs(vaps) do v.bridge_mac = M._guestportal.bridge_mac(v.ifname) end
 	return vaps
@@ -5449,16 +5461,42 @@ function M._guest_wg_resync(st)
 	return true
 end
 
--- Make the kernel and the listener match st.guest_portal.
+local function guest_listener_off()
+	M._guest_ctx = nil
+	if M._guest_server then M._guest_server:close() end
+	M._guest_server = nil
+end
+
+-- Make the kernel and the listener match st.guest_portal: the guest rules
+-- whenever a guest WLAN has them, the HTTP answer only while the portal is on.
 function M._guest_enforce(st, vaps)
 	local gp = M._guestportal
 	local spec = st.guest_portal
+	if type(spec) == "table" and spec.enabled and spec.v ~= gp.SPEC_VERSION then
+		-- Stored by an older openUF, in a shape this one does not build from.
+		-- The kernel keeps the rules it has (they outlive the daemon), and an
+		-- empty cfgversion makes the controller push again, which replaces it.
+		if st.adopted and st.cfgversion ~= "" then
+			st.cfgversion = ""
+			M._state.save(st)
+			io.stderr:write("guestportal: stored guest rules predate this version -- "
+				.. "asking the controller to push again\n")
+		end
+		return 0
+	end
 	if not (type(spec) == "table" and spec.enabled) then
 		gp.reconcile(nil)
-		M._guest_built, M._guest_ctx = nil, nil
-		if M._guest_server then M._guest_server:close() end
-		M._guest_server = nil
+		M._guest_built = nil
+		guest_listener_off()
 		return 0
+	end
+	vaps = vaps or M._guest_vaps(st)
+	local n = gp.reconcile(spec, vaps, M._guest_macs(st), M._guest_selfrun_on,
+		M._guest_garden(st))
+	M._guest_built = guest_vaps_key(vaps)
+	if not spec.portal then
+		guest_listener_off()
+		return n
 	end
 	-- The portal's guest_token (build_json). Its value would key the
 	-- controller's encrypted-cookie redirect, which openUF does not claim;
@@ -5468,10 +5506,6 @@ function M._guest_enforce(st, vaps)
 		st.guest_token = (bytes:gsub(".", function(c) return string.format("%02x", c:byte()) end))
 		M._state.save(st)
 	end
-	vaps = vaps or M._guest_vaps(st)
-	local n = gp.reconcile(spec, vaps, M._guest_macs(st), M._guest_selfrun_on,
-		M._guest_garden(st))
-	M._guest_built = guest_vaps_key(vaps)
 	M._guest_ctx = {url = spec.url, ap = st.mac, vaps = vaps}
 	if not M._guest_server then
 		local ok, server, err = pcall(gp.listen, M._socket())
@@ -5487,9 +5521,10 @@ end
 
 M._socket = function() return require("socket") end
 
--- A push's portal facts -> st.guest_portal, and the kernel made to match.
--- A push without redirector.status (a partial one) leaves it alone.
-function M._guest_apply_push(sys_raw, st)
+-- A push's guest rules -> st.guest_portal, and the kernel made to match.
+-- A push without redirector.status (a partial one) leaves it alone. wlans:
+-- every guest WLAN's id (_guest_wlans), whose VAPs the rules hold.
+function M._guest_apply_push(sys_raw, st, wlans)
 	local spec = M._guestportal.parse(sys_raw)
 	if not spec then return false end
 	for _, u in ipairs(spec.unknown) do
@@ -5497,6 +5532,7 @@ function M._guest_apply_push(sys_raw, st)
 			.. ("%q"):format(u) .. "\n")
 	end
 	spec.unknown = nil
+	spec.wlans = wlans or {}
 	st.guest_portal = spec.enabled and spec or nil
 	-- Before the rebuild, so this push's garden is enforced by it rather than
 	-- ten minutes later.
@@ -5505,7 +5541,7 @@ function M._guest_apply_push(sys_raw, st)
 	return true
 end
 
--- Once a minute while the portal is on: rebuild when the guest VAPs' netdevs
+-- Once a minute while there are guest rules: rebuild when the guest VAPs' netdevs
 -- changed (a push's `wifi reload` finishing, wireless coming up after the
 -- daemon). An empty list is "not answering yet" and changes nothing.
 M.GUEST_RESYNC_INTERVAL = 60
@@ -5547,7 +5583,7 @@ function M._guest_selfrun(st, contacted)
 	local selfrun = M._inform_fails >= M.GUEST_SELFRUN_FAILS
 		or (st.guest_vaps_down ~= nil and not contacted)
 	local mode
-	if type(spec) == "table" and spec.enabled == true and selfrun then
+	if type(spec) == "table" and spec.portal == true and selfrun then
 		mode = (st.guest_selfrun == "off") and "off" or "pass"
 	end
 	local changed = false

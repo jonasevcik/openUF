@@ -492,7 +492,7 @@ it `0644`; re-running `install.sh install` removes the world bits at once.
 | `inform_url` | URL for the inform heartbeat (every 10 s, or the interval the controller's `noop` names). Seeded from `conf.lua` on a first boot (or after a factory reset) and overwritten by the controller or by `syswrapper.sh set-inform`; once present here it always wins over `conf.lua` |
 | `use_gcm` | `true` when the controller has requested AES-128-GCM encryption (`use_aes_gcm=true` in mgmt_cfg) |
 | `blocked_stas` | MACs blocked from the controller's Clients view; re-applied to nftables on startup and to hostapd's deny list, so blocks survive restarts. The deny list is checked once a minute, at once when one of hostapd's control sockets in `/var/run/hostapd/` is replaced (hostapd restarted or an SSID rebuilt), and every heartbeat for 60 s after a config push or a Forget. A reload openUF did not run that keeps the SSID (LuCI, `wifi reload` by hand) is caught within a minute; until then the client can associate, but nftables drops its traffic. Replaced by the controller's `blocked_sta` list on every config push, so it can't drift from the controller's list |
-| `guest_wlans`, `guest_authorized`, `guest_portal`, `guest_token`, `guest_selfrun`, `guest_vaps_down`, `guest_wg_ips` | Guest portal state (⚠️ lab-validated only). `guest_wlans`: the wlanconf ids of the guest WLANs while the controller has the portal on, replaced on every config push. `guest_authorized`: each MAC the controller sent `authorize-guest` for, with the time it arrived; `unauthorize-guest` removes it and disconnects the guest. This map is where each station's `authorized` on a portal WLAN comes from (`true` everywhere else), and it fills the `authorized` nft set. It holds at most 512 entries; past that the oldest goes, and the controller re-authorizes it on the next heartbeat if its guest record is still active. `guest_portal`: what the enforcement is built from (portal URL, the portal's address and ports, restricted subnets), present only while the portal is on. `guest_token`: generated once, then reported while the portal is on. `guest_selfrun`: `pass` or `off`, from `mgmt_cfg`'s `selfrun_guest_mode`. `guest_vaps_down`: the guest WLANs `off` took down, until the controller answers again. `guest_wg_ips`: the walled garden's domain entries as resolved, `{allowed = {name = {ip, …}}, restricted = …}` — kept so a reboot rebuilds the rules without waiting on DNS, and so a name that stops resolving keeps the addresses it had. See § Guest portal |
+| `guest_wlans`, `guest_authorized`, `guest_portal`, `guest_token`, `guest_selfrun`, `guest_vaps_down`, `guest_wg_ips` | Guest portal state (⚠️ lab-validated only). `guest_wlans`: the wlanconf ids of the guest WLANs while the controller has the portal on, replaced on every config push. `guest_authorized`: each MAC the controller sent `authorize-guest` for, with the time it arrived; `unauthorize-guest` removes it and disconnects the guest. This map is where each station's `authorized` on a portal WLAN comes from (`true` everywhere else), and it fills the `authorized` nft set. It holds at most 512 entries; past that the oldest goes, and the controller re-authorizes it on the next heartbeat if its guest record is still active. `guest_portal`: the guest WLANs' rules as translated (`chains`), whether the portal is on (`portal`), its URL and the guest WLANs' ids (`wlans`), present while any guest WLAN has rules. `guest_token`: generated once, then reported while the portal is on. `guest_selfrun`: `pass` or `off`, from `mgmt_cfg`'s `selfrun_guest_mode`. `guest_vaps_down`: the guest WLANs `off` took down, until the controller answers again. `guest_wg_ips`: the walled garden's domain entries as resolved, `{allowed = {name = {ip, …}}, restricted = …}` — kept so a reboot rebuilds the rules without waiting on DNS, and so a name that stops resolving keeps the addresses it had. See § Guest portal |
 | `sta_rates` | Each client's own WiFi Speed Limit from `rate-update` (`up`/`down` in kbps, `-1` = no limit that way), for clients associated to this AP only. A client's entry goes when it leaves or reconnects, as the firmware's per-station class does; the controller sends it again on every connect |
 | `swvlan_backup` | Original `ports` strings of the stock `switch_vlan` sections, snapshotted before per-port VLAN assignment first modifies them; used to restore them (see § 6) |
 | `ip_mode`, `static_ip`, `static_netmask`, `static_gateway`, `static_dns` | The last "IP Settings" push the device applied. A push it could not apply (libuci refused the commit, the kernel refused the address, or the model map names no `lan_cpueth`) is logged and not recorded, so the record always matches what runs. `ip_mode` is `"static"` or `"dhcp"`; the `static_*` fields are set only in static mode and cleared on a revert to DHCP. `static_dns` is an array in the controller's primary/secondary order. A static push writes `proto=static`, `ipaddr`, `netmask`, `gateway` and `dns` on the UCI `network.lan` interface and runs `/etc/init.d/network reload`, so netifd stops its own DHCP client and owns the address, route and resolver; a revert to DHCP sets `proto=dhcp`, removes those options and reloads. A push that already matches UCI writes nothing. If the board has no UCI binding or no `lan` interface (or `lan` is neither `dhcp` nor `static`), openUF falls back to live `ip addr`/`ip route` and a `resolv.conf` write on `lan_cpueth`'s bridge (the port itself when it has none), and a reboot discards that. In static mode the record is re-applied on every start (a read-and-compare on the UCI path), because the controller does not re-push it (a matching `cfgversion` gets a `noop` back, carrying no `system_cfg` at all) — the same reason `blocked_stas` and `led_enabled` are reconciled at startup. On DHCP, DNS is left to the lease |
@@ -1555,21 +1555,31 @@ nft list table bridge openuf_l2guard
 ### Guest portal (Hotspot): ⚠️ lab-validated only
 
 Never run against a real guest WLAN on hardware; treat it as a preview. It turns on by
-itself when the controller pushes a guest WLAN with the portal enabled
-(`redirector.status=enabled` plus the guest `ebtables.*` rules). It turns off, removing
-everything, when the portal or the guest WLAN goes away, or on a factory reset.
+itself when the controller pushes a WLAN with **Guest Network** checked, **with the
+portal on or off**: the controller sends its guest `ebtables.*` rules either way. It turns
+off, removing everything, when the guest WLAN goes away, or on a factory reset.
 
-**What runs.** `guestportal.lua` builds two nftables tables from the pushed rules.
+**What runs.** `guestportal.lua` replays the pushed `GUESTIN`/`GUESTOUT` rules as nftables,
+rule by rule, in the chain and position the push gives each one (`-I` heads the chain,
+`-A` ends it), and each chain's policy as its last rule. UniFi firmware does the same
+(U7LR 6.8.2 replays every pushed rule as is). `bridge openuf_guest` hooks every live
+netdev of the guest WLANs.
 
-`bridge openuf_guest` hooks every live netdev of the guest WLANs. For an unauthorized guest:
-- **Allowed:** EAPOL, the portal's ports on the controller, broadcast DHCP, ARP and DNS.
-- **Dropped:** IPv6, other broadcast, multicast, and the restricted subnets
-  (`10/8`, `172.16/12`, `192.168/16` by default).
-- **Plain HTTP:** marked and handed to the bridge's own IP stack.
-- **Everything else:** dropped.
+| | Portal off (`GUESTIN -P ACCEPT`) | Portal on (`GUESTIN -P DROP`) |
+|---|---|---|
+| Allowed | everything not dropped below | EAPOL, the portal's ports on the controller, broadcast DHCP, ARP, DNS, the walled garden |
+| Dropped | IPv6, other broadcast, multicast, the restricted subnets (`10/8`, `172.16/12`, `192.168/16` by default), DNS to a server off the **Restrict DNS** list | the same, and everything else from a guest not yet authorized |
+| Plain HTTP | passes | marked and handed to the bridge's own IP stack (the portal redirect) |
 
-A MAC in the `authorized` set (filled from `state.json`'s `guest_authorized`) may reach
-any host other than the AP, but the restricted subnets still apply.
+**Restricting a guest network takes effect now.** Before, openUF ignored a guest WLAN's
+rules unless the portal was on. A WLAN flagged **Guest Network** loses IPv6 and its reach
+into private subnets, which can surprise on a network that was flagged without meaning
+it. Unicast DHCP renewals to a gateway inside a restricted subnet are dropped too; the
+client falls back to a broadcast, as with UniFi firmware.
+
+A MAC in the `authorized` set (filled from `state.json`'s `guest_authorized`) is accepted
+in `authorized_guests` (any host other than the AP), but the restricted subnets come
+before it.
 
 **The walled garden ("Pre-Authorization Access").** The controller splits the site's
 `allowed_subnet_<n>` / `restricted_subnet_<n>` list by what each entry *looks like*, not
@@ -1577,14 +1587,9 @@ by which list it is in, and sends the two halves by different routes:
 
 | Entry | How it arrives | What openUF does |
 |---|---|---|
-| IP or CIDR | `ebtables.<n>.cmd` — `-I GUESTIN -p 0x800 --ip-dst <net> -j ACCEPT` and its `-I GUESTOUT … --ip-src` twin, or `-A GUESTIN … -j DROP` for a restricted one | one `ip daddr … accept` / `ip saddr … accept` / `ip daddr … drop`, above every drop (allowed) or among the restricted-subnet drops |
-| domain name | `dnsmasq.walled_garden.1.site.<n>.{allowed,restricted}`, plus empty `ALLOWED_DOMAIN_IN` / `ALLOWED_DOMAIN_OUT` / `RESTRICTED_DOMAIN_IN` chains the firmware would fill | resolved on the AP with `nslookup`, then the same rules inline |
+| IP or CIDR | `ebtables.<n>.cmd` — `-I GUESTIN -p 0x800 --ip-dst <net> -j ACCEPT` and its `-I GUESTOUT … --ip-src` twin, or `-A GUESTIN … -j DROP` for a restricted one | replayed like every other rule |
+| domain name | `dnsmasq.walled_garden.1.site.<n>.{allowed,restricted}`, plus empty `ALLOWED_DOMAIN_IN` / `ALLOWED_DOMAIN_OUT` / `RESTRICTED_DOMAIN_IN` chains the firmware would fill | resolved on the AP with `nslookup`; the addresses fill those three chains |
 
-Two traps worth knowing:
-
-- **An IP entry carries no port**, unlike the portal's own accepts (`8880`, `8843`,
-  `8881`). A parser that requires one reads both the entry and the egress rule that lets
-  its replies back as unknown shapes and silently enforces neither.
 - **Re-resolution is on the controller's own cadence.** Along with the garden it pushes
   `*/10 * * * *  syswrapper.sh refresh-walled-garden 1`. openUF does that work in the
   inform loop (`GUEST_WG_INTERVAL`, 600 s) and on every config push, so `sysconf.lua`
@@ -1643,9 +1648,10 @@ selfrun starts after **3 informs in a row** go unanswered (`GUEST_SELFRUN_FAILS`
 backoff (10, 20, 40 s) that is about 70 s after the last answer, or about 130 s when the
 controller answered HTTP 503 (it is shedding load, so the wait goes to 60 s at once). Selfrun ends with the first
 answer, and it only does anything while the portal is on.
-- **`pass`, or never received:** openUF adds `meta pkttype other accept` to the `selfrun`
-  chain. Every guest then gets through, as an authorized one would: the restricted subnets
-  and the AP itself stay behind the portal's rules. Nobody could log in meanwhile, because
+- **`pass`, or never received:** openUF adds `accept` to the `selfrun` chain, which
+  `authorized_guests` jumps to last (the firmware appends `-j ACCEPT` to
+  `AUTHORIZED_GUESTS`). Every guest then gets through, as an authorized one would: the
+  restricted subnets and the AP itself stay behind the portal's rules. Nobody could log in meanwhile, because
   the portal is the controller's. The first answer empties the chain again.
 - **`off`:** the guest WLANs are taken down (`ip link set <vap> down`) and brought back up
   with the first answer: the netdev comes up and hostapd is told to start its beacon again
@@ -1665,8 +1671,9 @@ every portal login on the AP and logs "Missing Guest Token in AP[…] during gue
 authorization".
 
 **Where it differs from UniFi firmware, on purpose:**
-- **DNS passes for every guest.** UniFi firmware answers an unauthorized guest's DNS
-  itself; openUF runs no resolver.
+- **DNS passes on to the server the guest asked.** UniFi firmware answers an
+  unauthorized guest's DNS itself (`REDIRECT_DNS`); openUF runs no resolver, so that chain
+  accepts instead. A **Restrict DNS** list still comes first: a server off it is dropped.
 - **HTTPS is dropped, not answered.** The client's plain-HTTP connectivity check is what
   finds the portal.
 - **The redirect needs an IPv4 address on the guest network's bridge.** The answer
@@ -1689,8 +1696,8 @@ redirect. firewall4 already pulls in `kmod-nft-nat`.
 **Check it:**
 
     nft list table bridge openuf_guest      # selfrun is empty unless guests are let through
-    nft list table ip openuf_guest
-    netstat -lnt | grep 8820
+    nft list table ip openuf_guest          # portal on only
+    netstat -lnt | grep 8820                # portal on only
 
 **Log lines and what they mean:**
 - `guestportal: … not bridged`: those guests are blocked but not redirected.
@@ -1702,7 +1709,10 @@ redirect. firewall4 already pulls in `kmod-nft-nat`.
   the guest WLANs are down until the controller answers again
   (`guestportal: guest WLANs back up (…)`).
 - `guestportal: unrecognised guest rule shape`: the controller pushed a rule openUF
-  doesn't know. It was not applied.
+  doesn't know. It was not applied; the rest of its chain was.
+- `guestportal: stored guest rules predate this version -- asking the controller to push
+  again`: once, after upgrading from v0.13.0 or earlier with a guest portal on. The
+  kernel keeps the old rules until that push arrives (within one inform).
 - `guestportal: walled garden: <name> did not resolve -- keeping the last N address(es)`:
   DNS failed for that name this round; the rules it had still stand.
 - `guestportal: walled garden: <name> did not resolve and has no earlier answer -- not
@@ -1722,8 +1732,8 @@ redirect. firewall4 already pulls in `kmod-nft-nat`.
 
 **Check the garden:**
 
-    nft list chain bridge openuf_guest guestin | head -20   # allowed sites, above every drop
-    nft list chain bridge openuf_guest guestout             # their replies
+    nft list chain bridge openuf_guest allowed_domain_in    # resolved allowed sites
+    nft list chain bridge openuf_guest allowed_domain_out   # their replies
     grep -o '"guest_wg_ips":[^}]*}}' /etc/openuf/state.json # the last good answers
 
 ### Hairpin on SSIDs with Proxy ARP or Multicast Enhancement
