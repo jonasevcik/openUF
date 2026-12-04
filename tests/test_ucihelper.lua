@@ -3756,22 +3756,19 @@ return {
 				assert_eq(cl[1], "1", "channel 1 kept")
 				assert_eq(cl[2], "6", "channel 6 kept")
 				assert_eq(db.wireless.radio0.openuf_chanlist, "1", "openUF stamps what it wrote")
-				-- A blacklist that names only channels the regdomain already
-				-- withholds narrows nothing, so it writes nothing rather than
-				-- churning the band's whole channel list into UCI every push.
-				ucihelper.rf_config("radio0", nil, "auto", nil, nil, nil, nil, nil,
-					nil, nil, nil, nil, {14})
-				assert_nil(db.wireless.radio0.chanlist,
-					"a blacklist this radio has nothing in common with writes no chanlist")
-				assert_nil(db.wireless.radio0.openuf_chanlist, "and clears the stamp")
-				ucihelper.rf_config("radio0", nil, "auto", nil, nil, nil, nil, nil,
-					nil, nil, nil, nil, {2, 3, 4, 5, 7, 8, 9, 10, 12, 13, 14})
 				-- 5GHz, same push: acsdfs=disabled is its own hostapd flag,
 				-- not part of the candidate list.
 				ucihelper.rf_config("radio1", nil, "auto", nil, nil, nil, nil, nil,
 					nil, nil, nil, true, nil)
 				assert_eq(db.wireless.radio1.acs_exclude_dfs, "1", "ACS must skip DFS")
 				assert_nil(db.wireless.radio1.chanlist, "no blacklist, no chanlist")
+				-- A 5 GHz blacklist naming only what the regdomain already
+				-- withholds narrows nothing, so it writes nothing rather than
+				-- churning the band's whole channel list into UCI every push.
+				ucihelper.rf_config("radio1", nil, "auto", nil, nil, nil, nil, nil,
+					nil, nil, nil, nil, {165})
+				assert_nil(db.wireless.radio1.chanlist,
+					"a blacklist this radio has nothing in common with writes no chanlist")
 				ucihelper.rf_config("radio1", nil, "auto", nil, nil, nil, nil, nil,
 					nil, nil, nil, false, nil)
 				assert_eq(db.wireless.radio1.acs_exclude_dfs, "0", "DFS allowed again")
@@ -3783,22 +3780,73 @@ return {
 		fn = function()
 			with_ucihelper(function(db)
 				ucihelper._popen = function() return ARCHER_C5_IW_PHY end
+				seed_radios({"radio0", "radio1"})
+				local cursor = ucihelper._uci.cursor()
+				cursor:set("wireless", "radio1", "band", "5g")
+				ucihelper.rf_config("radio1", nil, "auto", nil, nil, nil, nil, nil,
+					nil, nil, nil, nil, {52})
+				assert_eq(table.concat(db.wireless.radio1.chanlist, ","), "36,149", "narrowed")
+				-- The site clearing its blacklist is the key simply vanishing.
+				ucihelper.rf_config("radio1", nil, "auto", nil, nil, nil, nil, nil,
+					nil, nil, nil, nil, nil)
+				assert_nil(db.wireless.radio1.chanlist, "chanlist removed with the blacklist")
+				assert_nil(db.wireless.radio1.openuf_chanlist, "stamp removed too")
+				-- A chanlist openUF never wrote is the user's own and stays,
+				-- on 2.4 GHz too, where Auto otherwise means 1/6/11.
+				cursor:set("wireless", "radio1", "chanlist", {"149"})
+				ucihelper.rf_config("radio1", nil, "auto", nil, nil, nil, nil, nil,
+					nil, nil, nil, nil, nil)
+				assert_eq(db.wireless.radio1.chanlist[1], "149", "hand-set chanlist untouched")
+				cursor:set("wireless", "radio0", "band", "2g")
+				cursor:set("wireless", "radio0", "chanlist", {"13"})
+				ucihelper.rf_config("radio0", nil, "auto", nil, nil, nil, nil, nil,
+					nil, nil, nil, nil, nil)
+				assert_eq(table.concat(db.wireless.radio0.chanlist, ","), "13",
+					"the 1/6/11 default does not replace a hand-set list")
+			end)
+		end
+	},
+	{
+		-- U7LR 6.8.2 ubntbox 0x462968: 2.4 GHz ACS considers 1, 6 and 11 only
+		-- (driver acs_2g_allch 0) unless the blacklist names all three; the
+		-- blacklist comes off whichever set that leaves.
+		name = "ucihelper: 2.4 GHz auto-channel picks from 1/6/11 unless all three are blacklisted",
+		fn = function()
+			with_ucihelper(function(db)
+				ucihelper._popen = function() return ARCHER_C5_IW_PHY .. [[
+Wiphy phy2
+	Band 1:
+		Capabilities: 0x11ef
+			HT20/HT40
+		Frequencies:
+			* 2417.0 MHz [2] (20.0 dBm)
+			* 2462.0 MHz [11] (20.0 dBm)
+]]
+				end
 				seed_radios({"radio0"})
 				local cursor = ucihelper._uci.cursor()
 				cursor:set("wireless", "radio0", "band", "2g")
-				ucihelper.rf_config("radio0", nil, "auto", nil, nil, nil, nil, nil,
-					nil, nil, nil, nil, {6})
-				assert_eq(db.wireless.radio0.chanlist[1], "1", "narrowed")
-				-- The site clearing its blacklist is the key simply vanishing.
-				ucihelper.rf_config("radio0", nil, "auto", nil, nil, nil, nil, nil,
-					nil, nil, nil, nil, nil)
-				assert_nil(db.wireless.radio0.chanlist, "chanlist removed with the blacklist")
-				assert_nil(db.wireless.radio0.openuf_chanlist, "stamp removed too")
-				-- A chanlist openUF never wrote is the user's own and stays.
-				cursor:set("wireless", "radio0", "chanlist", {"11"})
-				ucihelper.rf_config("radio0", nil, "auto", nil, nil, nil, nil, nil,
-					nil, nil, nil, nil, nil)
-				assert_eq(db.wireless.radio0.chanlist[1], "11", "hand-set chanlist untouched")
+				local function run(chan, blk)
+					ucihelper.rf_config("radio0", nil, chan, nil, nil, nil, nil, nil,
+						nil, nil, nil, nil, blk)
+					local cl = db.wireless.radio0.chanlist
+					return cl and table.concat(cl, ",") or "-"
+				end
+				-- Legal here: 1, 2, 6, 11, 13.
+				assert_eq(run("auto", nil), "1,6,11", "no blacklist: 1/6/11")
+				assert_eq(db.wireless.radio0.openuf_chanlist, "1", "stamped")
+				assert_eq(run("auto", {14}), "1,6,11", "a blacklist without 1/6/11 keeps all three")
+				assert_eq(run("auto", {6}), "1,11", "a blacklisted 6 comes off")
+				assert_eq(run("auto", {1, 11}), "6", "only 6 left")
+				assert_eq(run("auto", {1, 6}), "11", "two of the three do not open the band")
+				assert_eq(run("auto", {1, 6, 11}), "2,13",
+					"all three blacklisted: the whole band minus the blacklist")
+				assert_eq(run("auto", {1, 6, 11, 2}), "13", "still minus the blacklist")
+				-- A pinned channel runs no ACS: no candidate list, nothing in
+				-- hostapd's config to restart the radio over.
+				assert_eq(run(11, nil), "-", "fixed channel: no chanlist")
+				assert_nil(db.wireless.radio0.openuf_chanlist, "and the stamp is gone")
+				assert_eq(run("auto", nil), "1,6,11", "back on Auto: 1/6/11 again")
 			end)
 		end
 	},
@@ -3868,6 +3916,17 @@ Wiphy phy2
 				ucihelper.rf_config("radio0", nil, "auto", nil, nil, nil, nil, nil,
 					nil, nil, nil, nil, {1, 6, 13})
 				assert_nil(db.wireless.radio0.chanlist, "empty candidate list is never written")
+				-- No band and no blacklist: nothing to narrow, nothing to say.
+				cur:delete("wireless", "radio0", "band")
+				log = {}
+				io.stderr = {write = function(_, ...)
+					for _, s in ipairs({...}) do log[#log + 1] = s end
+				end}
+				ucihelper.rf_config("radio0", nil, "auto", nil, nil, nil, nil, nil,
+					nil, nil, nil, nil, nil)
+				io.stderr = real
+				assert_nil(db.wireless.radio0.chanlist, "unknown band: no 1/6/11 guess")
+				assert_eq(#log, 0, "and no log line without a blacklist to ignore")
 			end)
 		end
 	},

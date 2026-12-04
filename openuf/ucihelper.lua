@@ -1619,12 +1619,25 @@ function M.rf_config(radio, htmode, chan, txpwr, minrssi_enabled, minrssi_raw, r
 	-- use, which is exactly what phy_caps reads out of `iw phy` -- the
 	-- regdomain has already removed everything else, and disabled channels are
 	-- skipped there.
+	--
+	-- On 2.4 GHz the firmware narrows further (U7LR 6.8.2 ubntbox, the
+	-- blklst writer at 0x462968): its driver's ACS considers only 1, 6 and 11
+	-- (acs_2g_allch 0, also the driver default when no blklst is pushed) and
+	-- opens the whole band (acs_2g_allch 1) only when the blacklist names all
+	-- three. The blacklist is then taken off whichever set that leaves. So a
+	-- 2.4 GHz radio on Auto gets 1/6/11 minus the blacklist even when no
+	-- blacklist is pushed -- except over a chanlist set by hand, which the
+	-- push never asked to replace.
 	local chanlist = nil
-	if acs_blacklist then
+	local current = cursor:get("wireless", radio, "channel") or chan
+	local on_auto = current == "auto" or current == "0"
+	local hand_set = cursor:get("wireless", radio, "chanlist") ~= nil
+		and cursor:get("wireless", radio, "openuf_chanlist") ~= "1"
+	if acs_blacklist or (on_auto and not hand_set) then
 		local section = {
 			band    = cursor:get("wireless", radio, "band"),
 			hwmode  = cursor:get("wireless", radio, "hwmode"),
-			channel = cursor:get("wireless", radio, "channel") or chan,
+			channel = current,
 		}
 		-- band_for_device falls back to the channel number, and its documented
 		-- trap is that "auto" is not one: it answers "na" for a 2.4 GHz radio
@@ -1642,32 +1655,35 @@ function M.rf_config(radio, htmode, chan, txpwr, minrssi_enabled, minrssi_raw, r
 			-- alone. A guessed candidate list can contain nothing the radio
 			-- can actually use, and an ACS with no usable candidate is a radio
 			-- that does not come up -- strictly worse than ignoring the
-			-- blacklist.
-			io.stderr:write(string.format(
-				"openuf: %s: cannot read the %s channel list -- ignoring the"
-				.. " controller's channel blacklist\n", tostring(radio),
-				band or "radio's own"))
+			-- blacklist. Said only when there is a blacklist to ignore.
+			if acs_blacklist then
+				io.stderr:write(string.format(
+					"openuf: %s: cannot read the %s channel list -- ignoring the"
+					.. " controller's channel blacklist\n", tostring(radio),
+					band or "radio's own"))
+			end
 		else
 			local blocked = {}
-			for _, ch in ipairs(acs_blacklist) do blocked[ch] = true end
-			local keep, dropped = {}, 0
+			for _, ch in ipairs(acs_blacklist or {}) do blocked[ch] = true end
+			local only = band == "ng" and not (blocked[1] and blocked[6] and blocked[11])
+				and {[1] = true, [6] = true, [11] = true} or nil
+			local keep = {}
 			for _, ch in ipairs(legal) do
-				if blocked[ch] then
-					dropped = dropped + 1
-				else
+				if not blocked[ch] and (not only or only[ch]) then
 					keep[#keep + 1] = tostring(ch)
 				end
 			end
-			if dropped == 0 then
-				-- The blacklist names nothing this radio could have used anyway,
-				-- because the regdomain already excludes it. Writing the band's
-				-- entire channel list as a "candidate list" is a no-op that would be
-				-- churned into UCI on every push, so this counts as no narrowing at
-				-- all -- and tears down a narrowing openUF wrote earlier.
+			if #keep == #legal then
+				-- Nothing this radio could have used is excluded (the
+				-- regdomain already withholds what the blacklist names).
+				-- Writing the band's entire channel list as a "candidate list"
+				-- is a no-op that would be churned into UCI on every push, so
+				-- this counts as no narrowing at all -- and tears down a
+				-- narrowing openUF wrote earlier.
 			elseif #keep == 0 then
 				io.stderr:write(string.format(
-					"openuf: %s: the controller blacklists every %s channel this"
-					.. " radio has -- leaving auto-channel unrestricted\n",
+					"openuf: %s: the controller's channel blacklist leaves no %s"
+					.. " channel this radio has -- leaving auto-channel unrestricted\n",
 					tostring(radio), tostring(band)))
 			else
 				chanlist = keep
@@ -1677,8 +1693,9 @@ function M.rf_config(radio, htmode, chan, txpwr, minrssi_enabled, minrssi_raw, r
 	if chanlist then
 		cursor:set("wireless", radio, "chanlist", chanlist)
 		-- Same ledger shape as openuf_rates below: the blacklist going empty
-		-- is the key simply vanishing from the wire, which is otherwise
-		-- indistinguishable from a chanlist the user set by hand.
+		-- is the key simply vanishing from the wire, and a radio leaving Auto
+		-- needs no list either; both are otherwise indistinguishable from a
+		-- chanlist the user set by hand.
 		cursor:set("wireless", radio, "openuf_chanlist", "1")
 	elseif cursor:get("wireless", radio, "openuf_chanlist") == "1" then
 		cursor:delete("wireless", radio, "chanlist")

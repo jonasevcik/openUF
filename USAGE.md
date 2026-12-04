@@ -1265,6 +1265,7 @@ The controller sends both per radio, and only to a device claiming `wifi_caps2` 
 |---|---|---|---|
 | `radio.<n>.acsdfs=enabled\|disabled` | 5 GHz radio, always | `acs_exclude_dfs` 0/1 | `acs_exclude_dfs` |
 | `radio.<n>.blklst=12,2,13,…` | any radio, only while its channel is `auto` | `chanlist` (+ `openuf_chanlist`) | `chanlist` |
+| (none) | 2.4 GHz radio on `auto` | `chanlist` `1 6 11` minus the blacklist | `chanlist` |
 
 `blklst` is a **blacklist**, and hostapd has no blacklist — only `chanlist`, the list ACS may
 choose from. So openUF inverts it against the channels the radio's regdomain actually allows,
@@ -1272,23 +1273,29 @@ read from `iw phy` (which already drops what the domain forbids, and openUF drop
 channels on top: an AP may not beacon there). The order the controller sends does not matter;
 the list is written ascending.
 
-Three deliberate refusals, each logged:
+On **2.4 GHz, Auto picks only from 1, 6 and 11**, as on UniFi firmware, whose driver does
+the same. The blacklist comes off those three. Only a blacklist naming all three of them
+opens the rest of the band (minus the blacklist). A `chanlist` you set by hand stays, unless
+the site pushes a blacklist.
+
+Three deliberate refusals:
 
 - **A blacklist that excludes nothing the radio could have used** (say channel 14 in a
   regdomain without it) writes no `chanlist` at all, instead of churning the band's whole
   channel list into UCI on every push.
-- **Every channel of the band blacklisted** leaves auto-channel unrestricted: an ACS with no
-  candidate is a radio that does not come up.
+- **A blacklist that leaves no candidate** leaves auto-channel unrestricted, and says so: an
+  ACS with no candidate is a radio that does not come up.
 - **A radio on Auto whose UCI declares no `band`/`hwmode`** is left alone. The band would
   have to be guessed from the channel, and `auto` is not a channel — the guess answers
-  "5 GHz" for every radio, which would hand a 2.4 GHz radio a list of 5 GHz channels.
+  "5 GHz" for every radio, which would hand a 2.4 GHz radio a list of 5 GHz channels. With a
+  blacklist this is logged.
 
 `openuf_chanlist` records that openUF wrote the list, so when the site clears its blacklist
-(the key simply vanishes) the `chanlist` is removed again — while a `chanlist` set by hand on
-an unstamped radio is never touched.
+(the key simply vanishes) or the radio is pinned to a channel, the `chanlist` is removed
+again — while a `chanlist` set by hand on an unstamped radio is never removed.
 
-Both keys are inert on a radio pinned to a fixed channel: they are written, visible in UCI,
-and read by nothing until that radio is switched back to Auto. U7LR 6.8.2 does the same work
+`acsdfs` is inert on a radio pinned to a fixed channel: written, visible in UCI, and read by
+nothing until that radio is switched back to Auto. U7LR 6.8.2 does the same work
 through `wifitool <dev> block_acs_channel`, with the DFS list hardcoded for `acsdfs=disabled`.
 
 ### DFS radar reporting

@@ -1286,19 +1286,24 @@ parser keeps what it is given.
 
 U7LR 6.8.2 turns `blklst` into `wifitool <dev> block_acs_channel <list>` (and
 `block_acs_channel 0` to clear), and `acsdfs=disabled` into the same call over the hardcoded
-DFS list `52,56,…,144`. Neighbouring strings show the firmware also narrows 2.4 GHz ACS to
-1/6/11 unless `acs_2g_allch` is set, which has no controller key.
+DFS list `52,56,…,144`. On 2.4 GHz its driver's ACS considers only 1, 6 and 11
+(`iwpriv <vap> acs_2g_allch 0`, also the default when no `blklst` comes); ubntbox
+(0x462968) sets `acs_2g_allch 1` only when the blacklist names all three. An empty or `0`
+`blklst` becomes the block list `2,3,4,5,7,8,9,10,12,13,14`.
 
 openUF's equivalents, both `wifi-device` options read by hostapd's ACS: `acsdfs` →
 `acs_exclude_dfs` (written as an explicit 0/1), and `blklst` → `chanlist`. hostapd has **no
 blacklist**, only a candidate list, so the blacklist is inverted against the channels the
 radio's regdomain allows (from `ucihelper.phy_caps`, minus `no IR` channels: an AP may not
 beacon there), with `openuf_chanlist` as the ledger that lets the list be removed again
-without touching a hand-set `chanlist`. Three cases write nothing, each logged: a blacklist
-that excludes nothing this radio could have used, one covering the whole band (an ACS with no
-candidate never comes up), and a radio on Auto whose UCI declares no `band`/`hwmode` —
-`band_for_device` would fall back to the channel number, and `auto` is not one, so every
-radio would read as "na" and a 2.4 GHz radio would be handed 5 GHz channels.
+without touching a hand-set `chanlist`. A 2.4 GHz radio on Auto starts from 1/6/11 as the
+firmware does, blacklist or not, unless the blacklist names all three; a hand-set `chanlist`
+is left alone when no blacklist asks to replace it. Three cases write nothing: a blacklist
+that excludes nothing this radio could have used, one covering every candidate (logged: an
+ACS with no candidate never comes up), and a radio on Auto whose UCI declares no
+`band`/`hwmode` (logged when there is a blacklist) — `band_for_device` would fall back to
+the channel number, and `auto` is not one, so every radio would read as "na" and a 2.4 GHz
+radio would be handed 5 GHz channels.
 
 ### `stamgr.<n>.*` — per-radio Station Manager (Minimum RSSI)
 

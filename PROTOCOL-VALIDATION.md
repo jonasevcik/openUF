@@ -201,8 +201,9 @@ the controller sends unless a channel is pinned) hostapd ACS picks freely within
 domain, and its choice can be a poor one — it landed on 5 GHz channel 165, which CZ caps at
 **13 dBm**, and on 2.4 GHz channel 13, which plenty of client devices refuse outright. The
 controller's site-level Channel Plan exclusions are not on the wire unless `wifi_caps2` `0x10`
-is claimed (see the wire reference's auto-channel section); pinning the channel per radio in
-the device's Radios settings is the remedy.
+is claimed (see the wire reference's auto-channel section), and 2.4 GHz Auto now stays on
+1/6/11 as UniFi firmware's does; pinning the channel per radio in the device's Radios
+settings is the remedy for 5 GHz.
 
 ### The ports an AP reported were the CPU's, not the board's
 
