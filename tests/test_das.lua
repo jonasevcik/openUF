@@ -78,7 +78,7 @@ local function response_ok(pkt, req_auth, secret)
 		and pkt:sub(5, 20) == md5(pkt:sub(1, 4) .. req_auth .. pkt:sub(21) .. secret)
 end
 
-local NAS = "30b5c2d7b659"
+local NAS = "00005e00530a"
 local USER = attr(1, "alice")
 local SESSION = attr(44, "0123456789abcdef")
 
@@ -345,8 +345,8 @@ return {
 	{
 		name = "das: bssid_nas is hostapd's own NAS-Identifier default",
 		fn = function()
-			assert_eq(das.bssid_nas("30:B5:C2:D7:B6:59\n"), NAS, "12 lower-case hex digits")
-			assert_nil(das.bssid_nas("30:b5:c2"), "too short")
+			assert_eq(das.bssid_nas("00:00:5E:00:53:0A\n"), NAS, "12 lower-case hex digits")
+			assert_nil(das.bssid_nas("00:00:5e"), "too short")
 			assert_nil(das.bssid_nas(nil), "nothing read")
 		end
 	},
