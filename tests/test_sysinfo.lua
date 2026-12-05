@@ -2314,4 +2314,53 @@ return {
 			sysinfo._read_file = orig_rf
 		end
 	},
+	{
+		name = "sysinfo: bridge_host_macs() reads only the host entries on the bridge device",
+		fn = function()
+			local out = table.concat({
+				"00:00:5e:00:53:01 dev br-lan vlan 1 master br-lan permanent",
+				"00:00:5e:00:53:01 dev br-lan master br-lan permanent",
+				-- A port's own address: permanent, but on the port.
+				"00:00:5e:00:53:02 dev wan master br-lan permanent",
+				-- A learned host.
+				"00:00:5e:00:53:03 dev wan master br-lan ",
+				-- The bridge's own unicast/multicast list.
+				"00:00:5e:00:53:04 dev br-lan self permanent",
+				"33:33:00:00:00:01 dev br-lan self permanent",
+				-- A bridge whose name starts with this one's.
+				"00:00:5e:00:53:05 dev br-lan2 master br-lan2 permanent",
+			}, "\n") .. "\n"
+			local forks = 0
+			with_fixtures({}, {}, function()
+				sysinfo._run_cmd = function(cmd)
+					if cmd:find("bridge fdb show br br-lan", 1, true) then forks = forks + 1 return out end
+					return ""
+				end
+				sysinfo.begin_pass()
+				local h = sysinfo.bridge_host_macs("br-lan")
+				local n = 0
+				for _ in pairs(h) do n = n + 1 end
+				assert_true(h["00:00:5e:00:53:01"], "the host entry is read")
+				assert_eq(n, 1, "and nothing else")
+				assert_eq(sysinfo.bridge_fdb_ports("br-lan")["00:00:5e:00:53:03"], "wan",
+					"the learned-host reader answers from the same dump")
+				assert_eq(forks, 1, "one dump per pass for both readers")
+				sysinfo.end_pass()
+			end)
+		end
+	},
+	{
+		name = "sysinfo: bridge_vlan_filtering() reads the bridge's sysfs flag",
+		fn = function()
+			with_fixtures({
+				["/sys/class/net/br-openuf10/bridge/vlan_filtering"] = "1\n",
+				["/sys/class/net/br-lan/bridge/vlan_filtering"] = "0\n",
+			}, {}, function()
+				assert_eq(sysinfo.bridge_vlan_filtering("br-openuf10"), true, "VLAN-aware")
+				assert_eq(sysinfo.bridge_vlan_filtering("br-lan"), false, "VLAN-unaware")
+				assert_eq(sysinfo.bridge_vlan_filtering("br-gone"), nil, "unreadable")
+				assert_eq(sysinfo.bridge_vlan_filtering("../x"), nil, "unsafe name")
+			end)
+		end
+	},
 }

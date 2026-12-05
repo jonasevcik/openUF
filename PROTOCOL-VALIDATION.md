@@ -458,6 +458,72 @@ set dev lan2 learning on` and reloading the network put it back to `0`, while th
 and survives a link bounce, ageing out in ~140 s; and the socket's hosts leave `bridge fdb show
 dev <socket>`.
 
+### The moved socket's own unicast needs a VLAN-aware bridge
+
+The same shared table bites in the other direction. `wan` stays in `br-lan` with learning on,
+so the ASIC files the gateway against it (`00:00:5e:00:53:01 dev wan self`). A unicast frame the device on `lan2` sends to the gateway hits that
+entry. `wan` is outside `lan2`'s port matrix, so the switch drops the frame. The capture is the
+September one mirrored: broadcasts and multicasts reach the CPU, unicast never does, and the
+device looks alive but cannot answer anything. The port's own MIB is the proof the CPU-side
+counters cannot give. Trådfri hub on port 2, live, 2026-12-05:
+
+| `lan2` state | `RxUnicast` / `RxFiltering` (MIB) | ping from the Home LAN |
+|---|---|---|
+| VLAN-unaware (as shipped since 09-12) | 217 499 / 217 499, every unicast frame since boot | 0/5, 7 replies filtered |
+| `wan` learning off, gateway entry aged out (~180 s) | +5 / +0 | 5/5 |
+| `br-openuf10` VLAN-aware, written by openUF | +30 / +0 | 30/30 |
+
+**Fix:** `switchvlan.dsa_apply` sets `vlan_filtering '1'` on `openuf_brdev<vid>` while the
+bridge holds a socket. mt7530 sets the VLAN mode per port (`mt7530_port_vlan_filtering`, 6.12).
+The socket goes to security mode and classifies on its PVID (1, the kernel default). The
+uplink stays VLAN-unaware, transparent on VID 0. VLAN entries carry `IVL_MAC`, so the
+gateway's VID-0 entry never matches the socket's VID-1 lookup. Netifd's `has_vlans` is
+`vlan_filtering && vlans_configured`. With no `bridge-vlan` sections it never deletes
+VLAN 1, so the VAPs that `wifi reload` recreates rejoin with it: checked live, 7 IoT stations
+back and the hub reachable. Checked as well: management, a wired `br-lan` host, the tagged
+uplink (`udhcpc -i br-openuf10`) and the controller's attribution (hub on IoT, VLAN 10, port 2).
+The port matrix still applies in security mode. With the PVID at 1, which `br-lan`'s sockets
+also hold in hardware, the hub's multicast never reached VLAN 1: the Living room AP's `br-lan`
+did not learn it in 90 s.
+
+Not established: why the hub worked from 09-12 until the AP rebooted (~2026-11-29) on the same
+firmware. The runtime move left some switch state different from a clean boot.
+
+### The VLAN's hosts need a host entry on the uplink bridge
+
+Traffic *to* the VLAN's hosts floods. The uplink looks up every frame under VID 0, its tagged
+ones too, and the VLAN's hosts are never known there. The moved socket learns nothing, and DSA
+offloads the VLAN-aware bridge's WiFi stations under its PVID (`dev phy0-ap1 vlan 1 offload`).
+So the gateway's unicast to them goes to every socket in `wan`'s port matrix, still tagged. The
+station half came with the VLAN-aware bridge: made VLAN-unaware again, a station relearned under
+VID 0 and stopped flooding. Office AP, 75 pings of 600 bytes, `lan4` `TxPktSz512To1023`, 2026-12-05:
+
+| Target | VLAN-aware bridge only | + host entry on `br-lan` |
+|---|---|---|
+| Trådfri hub on `lan2` | +76 over background | +0 |
+| IoT station on `phy0-ap1` | +68 over background | +1 |
+| `lan4` background, per 15 s | 15–32 | 0 |
+
+The background was itself this flood: the IoT stations' downstream traffic.
+
+**Fix:** for each such host, `bridge fdb replace <mac> dev br-lan self local`. DSA programs a
+static VID-0 entry pointing at the CPU port, the one place those frames need to go. Deleting
+it brings the flood back (+75). inform.lua asks only for hosts visible on the VLAN side right
+now: live stations of a VLAN-aware bridge's VAPs, and tap entries of a moved socket with
+carrier. It never asks for a MAC `br-lan` has learned itself. A tmpfs ledger records what
+openUF added, so only those are deleted, and the init script's stop clears them. Steady state
+costs two sysfs reads per heartbeat and no fork. Live-confirmed on the Office AP 2026-12-05:
+hub and 7 stations installed, the hub still on port 2 with its IP, stop clears all 8, start
+restores them.
+
+**Trade:** `br-lan` treats the MAC as its own. A host that turns up on the management network
+of this switch with the same MAC (a phone that keeps it across SSIDs) loses frames from
+`br-lan`'s ports until the next heartbeat withdraws the entry.
+
+Toggling a bridge's `vlan_filtering` at runtime left one station's VID-0 entry behind: after
+its `bridge fdb del` it still did not flood. openUF never toggles a live bridge; netifd
+applies the option on reload.
+
 ### The attribution row was a client
 
 One day after that fix, the wired IoT device on the assigned socket was listed in Client Devices
@@ -468,7 +534,7 @@ wired-host sources — it is the only one on a DSA board.** A second, independen
 while tracing it: `port_table` resolved the *uplink's* bridge once and asked it about every
 socket, so a socket living in any other bridge reported nothing even with learning on.
 
-#### Why `learning '1'` cannot come back
+#### Restoring `learning '1'`
 
 | Attempt | Outcome |
 | --- | --- |
@@ -476,8 +542,9 @@ socket, so a socket living in any other bridge reported nothing even with learni
 | Flush the offending ASIC entry | ENOENT / EOPNOTSUPP, survives a link bounce, and re-learned on the client's next frame |
 | `locked on` + `mab on` | Locked FDB entries are deliberately *not* pushed to switchdev — the exact split wanted — but `locked` blocks the client until an authenticator authorises it, and authorising means a **static** entry, which *is* offloaded. mt7530 does not offer `BR_PORT_LOCKED` either |
 | Per-bridge FID | `mt7530_port_set_vlan_unaware()` puts VLAN-unaware bridges in transparent/fallback mode on VID 0, so every VLAN-unaware bridge shares one learning domain no matter which Linux bridge owns the port. That *is* the measured failure |
+| VLAN-aware VLAN bridge | **Works.** The socket learns under VID 1 (`dev lan2 vlan 1 self`), and the uplink's VID-0 lookup misses it: 111/111 gateway-to-hub pings over 2 min. openUF still writes `learning '0'`, because the tap below keys on it and is the only source of the device's IP |
 
-**The one that would work, and why openUF does not do it.** `vlan_filtering '1'` on `br-lan`
+**The br-lan version, and why openUF does not do it.** `vlan_filtering '1'` on `br-lan`
 plus `config bridge-vlan` makes MT7531 VLAN-aware; `mt7530_hw_vlan_add()` sets `IVL_MAC`
 (independent VLAN learning), so the client's entry would be keyed per-VLAN and the uplink would
 be a member of that VLAN — the reply gets forwarded in hardware instead of dropped. It is

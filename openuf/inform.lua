@@ -794,6 +794,50 @@ end
 -- st: current state table
 -- cfg: device configuration (from conf.lua)
 -- ufhw: ufmodel table
+-- The MACs that need a host entry on the uplink bridge (switchvlan's
+-- reconcile_host_fdb explains the flood it stops): every host the AP can see
+-- right now behind a VLAN-aware bridge other than the uplink's -- the live
+-- stations of its VAPs, and what the nft tap saw on a moved socket that still
+-- has carrier. Empty when the uplink bridge is itself VLAN-aware or cannot
+-- be read: the premise (uplink lookups at VID 0) does not hold, and any entry
+-- openUF installed earlier is withdrawn.
+--
+-- Never a MAC the uplink bridge has learned on one of its own ports: that host
+-- is on the management network, and a host entry would swallow its frames.
+-- Every input is already in hand for this pass (the station loop, the FDB dump
+-- and tap read the port loop took); the only new reads are one sysfs flag per
+-- bridge.
+function M._host_fdb_want(uplink_bridge, sta_where, moved_socks, self_macs)
+	local si = M._sysinfo
+	if si.bridge_vlan_filtering(uplink_bridge) ~= false then return {} end
+	local aware = {}
+	local function is_aware(br)
+		if not br or br == uplink_bridge then return false end
+		if aware[br] == nil then aware[br] = si.bridge_vlan_filtering(br) == true end
+		return aware[br]
+	end
+	local want = {}
+	for mac, ifname in pairs(sta_where or {}) do
+		local ok, br = pcall(si.bridge_of, ifname)
+		if ok and is_aware(br) then want[mac:lower()] = true end
+	end
+	local tap
+	for _, s in ipairs(moved_socks or {}) do
+		if s.up and is_aware(s.bridge) then
+			tap = tap or si.nft_tap()
+			for _, mac in ipairs((tap and tap.macs or {})[s.ifname] or {}) do
+				want[mac:lower()] = true
+			end
+		end
+	end
+	if next(want) == nil then return want end
+	local learned = si.bridge_fdb_ports(uplink_bridge)
+	for mac in pairs(want) do
+		if learned[mac] or (self_macs and self_macs[mac]) then want[mac] = nil end
+	end
+	return want
+end
+
 function M.build_json(st, cfg, ufhw)
 	local uap = ufhw and ufhw.uap or {}
 
@@ -848,6 +892,10 @@ function M.build_json(st, cfg, ufhw)
 	-- wireless client bridged into br-lan (and thus also visible in the
 	-- bridge FDB) is never double-reported as a wired client too.
 	local station_macs = {}
+	-- Each live station's netdev ({[mac] = ifname}), from the same loop: the
+	-- uplink-bridge host entries below are kept for the stations of a
+	-- VLAN-aware VLAN bridge only while they are actually there.
+	local sta_where = nil
 	-- WiFi Experience tallies, one per VAP, filled by the per-VAP station
 	-- loop further down: all of them for the device's score, and per radio
 	-- for that radio's (see satisfaction.lua).
@@ -1730,6 +1778,7 @@ function M.build_json(st, cfg, ufhw)
 			if not ok_if then shape_obs.complete = false end
 		end
 		M._shape_obs = shape_obs
+		sta_where = shape_obs.where
 		-- Minimum RSSI's kick: one-shot deauth (ucihelper.kick_station), no
 		-- block; hostapd's rssi_reject_assoc_rssi keeps the client from
 		-- coming straight back.
@@ -1860,6 +1909,8 @@ function M.build_json(st, cfg, ufhw)
 	local cpu_iface = iface_by_name[cfg and cfg.net and cfg.net.lan_cpueth]
 
 	local port_table = {}
+	-- Sockets openUF moved out of the uplink bridge, for _host_fdb_want.
+	local moved_socks = {}
 	for _, p in ipairs(ports) do
 		local phys = uplink_phys and M._switchvlan
 			and M._switchvlan.resolve_swport(cfg, p.swport) or nil
@@ -2005,6 +2056,10 @@ function M.build_json(st, cfg, ufhw)
 				-- forks `nft` at all.
 				local allow_tap = (uplink_bridge ~= nil and sock_bridge ~= nil
 					and sock_bridge ~= uplink_bridge)
+				if allow_tap then
+					moved_socks[#moved_socks + 1] = {ifname = p.ifname,
+						bridge = sock_bridge, up = entry.up}
+				end
 				-- Which VLAN this socket carries, read off the bridge openUF
 				-- moved it into rather than plumbed down from the push: that
 				-- bridge IS the VLAN (ucihelper names it br-openuf<vid>), so
@@ -2021,6 +2076,13 @@ function M.build_json(st, cfg, ufhw)
 			end
 		end
 		port_table[#port_table + 1] = entry
+	end
+	if uplink_bridge and M._switchvlan and M._switchvlan.reconcile_host_fdb then
+		pcall(function()
+			M._switchvlan.reconcile_host_fdb(uplink_bridge,
+				M._host_fdb_want(uplink_bridge, sta_where, moved_socks, self_macs),
+				M._sysinfo.bridge_host_macs(uplink_bridge))
+		end)
 	end
 
 	-- lldp_table (field names confirmed against the real controller's OXMua

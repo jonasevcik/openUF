@@ -50,7 +50,14 @@ local function new_mock_uci()
 		end
 	end
 
-	function cursor:delete(config, section)
+	function cursor:delete(config, section, option)
+		-- libuci's delete takes an optional option name and then removes only
+		-- that option. Ignoring it here would delete the whole section and
+		-- make an option teardown look like a section teardown.
+		if option ~= nil then
+			if db[config] and db[config][section] then db[config][section][option] = nil end
+			return
+		end
 		if db[config] then db[config][section] = nil end
 		for i, name in ipairs(order[config] or {}) do
 			if name == section then table.remove(order[config], i) break end
@@ -160,6 +167,18 @@ local function with_capture(fn)
 	local ok, err = pcall(fn, cmds)
 	switchvlan._exec = orig
 	switchvlan._uci = nil
+	if not ok then error(err, 0) end
+end
+
+-- Point the host-entry ledger at a scratch file for the length of fn.
+local function with_ledger(fn)
+	local path = os.tmpname()
+	os.remove(path)
+	local orig = switchvlan.HOST_FDB_LEDGER
+	switchvlan.HOST_FDB_LEDGER, switchvlan._host_fdb = path, nil
+	local ok, err = pcall(fn, path)
+	switchvlan.HOST_FDB_LEDGER, switchvlan._host_fdb = orig, nil
+	os.remove(path)
 	if not ok then error(err, 0) end
 end
 
@@ -1310,6 +1329,77 @@ return {
 		end
 	},
 	{
+		name = "switchvlan/dsa: a VLAN bridge holding a socket is VLAN-aware",
+		fn = function()
+			-- Every bridge VLAN-unaware means one ASIC address table keyed on
+			-- VID 0: the uplink files the gateway there, and every unicast the
+			-- socket's device sends to it hits that entry and is dropped in
+			-- hardware (port MIB: RxFiltering == RxUnicast). VLAN-aware puts
+			-- the socket's lookups on VID 1, where the uplink never learns.
+			local u = dsa_board()
+			with_capture(function(cmds)
+				switchvlan._uci = u.mock
+				local st = {}
+				switchvlan.apply(dsa_push(3, 10), DSA_CFG, st, {}, nil, "wan")
+				assert_eq(u.db.network["openuf_brdev10"].vlan_filtering, "1",
+					"the bridge the socket joined filters VLANs")
+				assert_eq(u.db.network["brlan"].vlan_filtering, nil,
+					"br-lan is never touched")
+				local n = #cmds
+				assert_false(switchvlan.apply(dsa_push(3, 10), DSA_CFG, st, {}, nil, "wan"),
+					"a steady push does not re-dirty it")
+				assert_eq(#cmds, n, "and issues no reload")
+			end)
+		end
+	},
+	{
+		name = "switchvlan/dsa: a VLAN bridge with no socket stays VLAN-unaware",
+		fn = function()
+			-- A tagged SSID alone never touches the ASIC; flipping its bridge
+			-- would only add a network reload.
+			local u = dsa_board()
+			with_capture(function()
+				switchvlan._uci = u.mock
+				local st = {}
+				switchvlan.apply(dsa_push(3, 20), DSA_CFG, st, {}, nil, "wan")
+				assert_eq(u.db.network["openuf_brdev10"].vlan_filtering, nil,
+					"VLAN 10's bridge holds only its uplink")
+			end)
+		end
+	},
+	{
+		name = "switchvlan/dsa: the last socket leaving turns VLAN filtering off",
+		fn = function()
+			local u = dsa_board()
+			with_capture(function()
+				switchvlan._uci = u.mock
+				local st = {}
+				switchvlan.apply(dsa_push(3, 10), DSA_CFG, st, {}, nil, "wan")
+				switchvlan.apply({enabled = true, vlans = {}, ports = {}},
+					DSA_CFG, st, {}, nil, "wan")
+				assert_eq(u.db.network["openuf_brdev10"].vlan_filtering, nil,
+					"back to VLAN-unaware")
+				assert_eq(joined(u, "openuf_brdev10"), "wan.10",
+					"and the bridge itself is ucihelper's and stays")
+			end)
+		end
+	},
+	{
+		name = "switchvlan/dsa: restore turns VLAN filtering off",
+		fn = function()
+			local u = dsa_board()
+			with_capture(function()
+				switchvlan._uci = u.mock
+				local st = {}
+				switchvlan.apply(dsa_push(3, 10), DSA_CFG, st, {}, nil, "wan")
+				switchvlan.restore(st, DSA_CFG)
+				assert_eq(u.db.network["openuf_brdev10"].vlan_filtering, nil,
+					"no VLAN filtering left behind")
+				assert_eq(joined(u, "openuf_brdev10"), "wan.10", "bridge kept")
+			end)
+		end
+	},
+	{
 		name = "switchvlan/dsa: restore leaves no learning override behind",
 		fn = function()
 			local u = dsa_board()
@@ -1324,6 +1414,73 @@ return {
 				assert_eq(joined(u, "brlan"), "lan2,lan3,lan4,wan",
 					"and br-lan is back as the board shipped it")
 			end)
+		end
+	},
+	{
+		name = "switchvlan/dsa: host entries are added once, recorded, and steady state forks nothing",
+		fn = function()
+			with_capture(function(cmds) with_ledger(function(path)
+				local H1, H2 = "00:00:5e:00:53:01", "00:00:5e:00:53:02"
+				assert_eq(switchvlan.reconcile_host_fdb("br-lan", {[H1] = true, [H2] = true}, {}), 2,
+					"two entries to add")
+				local line = cmds[#cmds]
+				assert_true(line:find("bridge fdb replace " .. H1 .. " dev br-lan self local", 1, true) ~= nil,
+					"H1 added as a local entry on the bridge device")
+				assert_true(line:find("bridge fdb replace " .. H2, 1, true) ~= nil, "H2 too, in the same fork")
+				local before = #cmds
+				assert_eq(switchvlan.reconcile_host_fdb("br-lan", {[H1] = true, [H2] = true},
+					{[H1] = true, [H2] = true}), 0, "steady state")
+				assert_eq(#cmds, before, "no fork when the kernel already matches")
+				local f = io.open(path); local led = f:read("*a"); f:close()
+				assert_true(led:find("br-lan " .. H1, 1, true) ~= nil, "ledger records H1")
+			end) end)
+		end
+	},
+	{
+		name = "switchvlan/dsa: only recorded host entries are ever deleted",
+		fn = function()
+			with_capture(function(cmds) with_ledger(function()
+				local H1, OTHER = "00:00:5e:00:53:01", "00:00:5e:00:53:09"
+				switchvlan.reconcile_host_fdb("br-lan", {[H1] = true}, {})
+				-- A fresh daemon reads the ledger back from tmpfs.
+				switchvlan._host_fdb = nil
+				assert_eq(switchvlan.reconcile_host_fdb("br-lan", {}, {[H1] = true, [OTHER] = true}), 1,
+					"one delete")
+				assert_true(cmds[#cmds]:find("bridge fdb del " .. H1 .. " dev br-lan self", 1, true) ~= nil,
+					"the recorded entry goes")
+				assert_true(cmds[#cmds]:find(OTHER, 1, true) == nil, "an entry openUF did not add stays")
+				-- The delete did not take: retried, not orphaned.
+				assert_eq(switchvlan.reconcile_host_fdb("br-lan", {}, {[H1] = true}), 1, "retried")
+				-- Gone from the kernel: forgotten, and nothing more to run.
+				assert_eq(switchvlan.reconcile_host_fdb("br-lan", {}, {}), 0, "settled")
+				assert_eq(next(switchvlan._host_fdb), nil, "ledger empty")
+			end) end)
+		end
+	},
+	{
+		name = "switchvlan/dsa: host_fdb_clear withdraws every recorded entry",
+		fn = function()
+			with_capture(function(cmds) with_ledger(function(path)
+				local H1 = "00:00:5e:00:53:01"
+				switchvlan.reconcile_host_fdb("br-lan", {[H1] = true}, {})
+				switchvlan._host_fdb = nil
+				assert_eq(switchvlan.host_fdb_clear(), 1, "one entry withdrawn")
+				assert_true(cmds[#cmds]:find("bridge fdb del " .. H1 .. " dev br-lan self", 1, true) ~= nil,
+					"from the bridge the ledger names")
+				assert_true(io.open(path) == nil, "ledger removed")
+			end) end)
+		end
+	},
+	{
+		name = "switchvlan/dsa: host entries never splice an unsafe name into the shell",
+		fn = function()
+			with_capture(function(cmds) with_ledger(function()
+				assert_eq(switchvlan.reconcile_host_fdb("-br", {["00:00:5e:00:53:01"] = true}, {}), 0,
+					"bad bridge")
+				assert_eq(switchvlan.reconcile_host_fdb("br-lan", {["x; reboot"] = true}, {}), 0,
+					"bad MAC")
+				assert_eq(#cmds, 0, "nothing run")
+			end) end)
 		end
 	},
 }

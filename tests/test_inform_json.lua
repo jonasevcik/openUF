@@ -3188,4 +3188,48 @@ return {
 			assert_eq(id.serial, p.serial, "serial")
 		end
 	},
+	{
+		name = "inform: _host_fdb_want asks for the VLAN side's live hosts only",
+		fn = function()
+			local si = inform._sysinfo
+			local keys = {"bridge_vlan_filtering", "bridge_of", "nft_tap", "bridge_fdb_ports"}
+			local saved = {}
+			for _, k in ipairs(keys) do saved[k] = si[k] end
+			local aware = {["br-lan"] = false, ["br-openuf10"] = true, ["br-openuf20"] = false}
+			local master = {["phy0-ap1"] = "br-openuf10", ["phy0-ap0"] = "br-lan",
+				["phy1-ap1"] = "br-openuf20"}
+			local tap_reads = 0
+			si.bridge_vlan_filtering = function(b) return aware[b] end
+			si.bridge_of = function(i) return master[i] end
+			si.nft_tap = function()
+				tap_reads = tap_reads + 1
+				return {macs = {lan2 = {"00:00:5e:00:53:21"}, lan3 = {"00:00:5e:00:53:22"}}}
+			end
+			si.bridge_fdb_ports = function() return {["00:00:5e:00:53:13"] = "wan"} end
+			local ok, err = pcall(function()
+				local want = inform._host_fdb_want("br-lan", {
+					["00:00:5e:00:53:11"] = "phy0-ap1",  -- station, VLAN-aware bridge
+					["00:00:5e:00:53:12"] = "phy0-ap0",  -- station on the uplink bridge
+					["00:00:5e:00:53:14"] = "phy1-ap1",  -- WLAN-only VLAN: VLAN-unaware
+					["00:00:5e:00:53:13"] = "phy0-ap1",  -- also learned by the uplink bridge
+				}, {
+					{ifname = "lan2", bridge = "br-openuf10", up = true},
+					{ifname = "lan3", bridge = "br-openuf10", up = false},
+				}, {})
+				local got = {}
+				for mac in pairs(want) do got[#got + 1] = mac end
+				table.sort(got)
+				assert_eq(table.concat(got, ","), "00:00:5e:00:53:11,00:00:5e:00:53:21",
+					"live station and tapped host with carrier, nothing else")
+				local reads = tap_reads
+				inform._host_fdb_want("br-lan", {}, {}, {})
+				assert_eq(tap_reads, reads, "no moved socket, no nft read")
+				aware["br-lan"] = true
+				assert_eq(next(inform._host_fdb_want("br-lan", {["00:00:5e:00:53:11"] = "phy0-ap1"},
+					{}, {})), nil, "VLAN-aware uplink bridge: nothing")
+			end)
+			for _, k in ipairs(keys) do si[k] = saved[k] end
+			if not ok then error(err, 0) end
+		end
+	},
 }
