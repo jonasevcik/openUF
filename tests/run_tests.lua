@@ -179,6 +179,7 @@ local test_files = {
 	"tests/test_netconfig.lua",
 	"tests/test_firewall.lua",
 	"tests/test_bcfilter.lua",
+	"tests/test_dnsassist.lua",
 	"tests/test_rrmscan.lua",
 	"tests/test_assoctrack.lua",
 	"tests/test_shaper.lua",

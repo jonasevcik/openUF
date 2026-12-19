@@ -37,6 +37,7 @@ the device has.
 | `kmod-ifb` | The **upload** half of WiFi Speed Limit, queued: each SSID's incoming frames are redirected to an IFB device (`oufb<ifindex>`) and shaped there. Without it upload falls back to dropping the excess (tc `police`), which TCP handles far worse (lab: 0.78 Mbit/s under a 2 Mbit/s limit with a tight bucket). openUF logs `no IFB device (install kmod-ifb)` once |
 | `kmod-sched-act-police` | Only for that fallback, when `kmod-ifb` is missing. `police` is a tc *action*, a separate module absent from a stock filogic image |
 | `coreutils-stat` | `stat` — only if your build has no `stat` applet (some do not). `inform.lua` uses `stat -c %Y` to notice an out-of-process `state.json` write, i.e. an SSH `set-adopt` or a manual `reset-inform`; without it those are ignored until restart. Enabling busybox's own `stat` applet is smaller |
+| `dnsmasq` | **Optional**, only for DNS Assistance (`dns_assistance = true`, [§ DNS Assistance](#dns-assistance-opt-in)). openUF runs its own instance; the stock `dnsmasq` service stays stopped and disabled. `install.sh` does not install it |
 | `usteer` | Band Steering (Behavior Controls) — ubus-based client-steering daemon, driven by `openuf/usteer.lua`. Roaming Assistant needs it too, for its view of which AP hears a client how loudly |
 | `wpad-mbedtls` (or `wpad-openssl`, `wpad-wolfssl`, `wpad`, `wpad-mesh-*`, `hostapd-*`) | Full hostapd build — **required, not optional.** The controller sends `aaa.<n>.bss_transition` with every WLAN, so openUF always writes `bss_transition`, and `wpad-basic-*` (built without `CONFIG_WNM`) stops at "unknown configuration item 'bss_transition'" with the radio down. Any full build will do. It conflicts with the basic one, so a plain `apk add` of it fails: swap with `apk add wpad-mbedtls '!wpad-basic-mbedtls'` |
 
@@ -1554,6 +1555,68 @@ controller to use those reports instead of guessing roams from heartbeats.
 - Turn it off with `assoc_tracker = false` (it goes with the connection stages). The capability
   bit goes too, and the controller falls back to guessing roams from heartbeats.
 
+### DNS Assistance (opt-in)
+
+Per WLAN under Advanced: Off, Auto or Manual (up to two IPv4 servers). Off by default, because
+while on it takes over the DNS of every client on the WLANs that enable it. The controller
+pushes it only to an AP claiming `fw3_caps` `0x8`; openUF claims that only when both of these hold,
+and otherwise the controller warns "Some access points do not support DNS Assistance" and pushes nothing:
+
+1. `dns_assistance = true` in `conf.lua`
+2. `/usr/sbin/dnsmasq` exists
+
+```sh
+apk add dnsmasq
+service dnsmasq stop; service dnsmasq disable    # openUF runs its own copy; the stock one would fight your DHCP server
+# set dns_assistance = true in /opt/openuf/conf.lua, then
+/etc/init.d/openuf restart
+```
+
+No Force Provision was needed on hardware: the setting arrives with the next push and the
+redirect is up about 12 s after the WLAN is saved.
+
+What it does. The stock firmware is opaque, so this is openUF's reading of the controller's
+tooltip ("resolving queries locally; if latency is high or queries fail, redirected to reliable
+DNS servers"), not a copy of it. A private `dnsmasq` (port 5354, `cache-size=150`, `strict-order`,
+own conf and pid file in `/tmp`) asks the AP's own resolver first and moves to the next server
+when that one fails: the two Manual servers, or **1.1.1.1 and 8.8.8.8 in Auto**, which is openUF's
+choice because the controller names none. A stateless `bridge openuf_dnsassist` table rewrites
+a client's query for that resolver to the AP, and the answer back to look like the resolver's.
+The wire keys are in [WIRE-REFERENCE](docs/WIRE-REFERENCE.md); the evidence is in
+[PROTOCOL-VALIDATION](PROTOCOL-VALIDATION.md#dns-assistance-needs-no-nat).
+
+| Setting | Meaning |
+|---|---|
+| `dns_assistance` | `false` by default, and also when the key is missing. `true` claims the capability when `dnsmasq` is installed |
+
+Scope, plainly:
+
+- **One resolver is intercepted**: the first nameserver in the AP's `resolv.conf` (the gateway on a
+  normal setup). With no conntrack the reply rewrite has to know whom the client asked. A client that
+  asks anyone else (a hardcoded 8.8.8.8, a Pi-hole handed out by DHCP), uses DoH or DoT, or queries over
+  IPv6 is left alone.
+- **Only the bridge that holds the AP's IPv4 address** is served. A WLAN on a VLAN bridge has no address
+  on the AP, so the redirected packet has no way back; it is named in the log and left alone.
+- **Fails open.** Every heartbeat checks that `dnsmasq` is alive; if it is gone the redirect is removed
+  (clients go straight to the gateway again) and the start is retried at most once a minute.
+- Turning the mode off, deleting the WLAN, or `dns_assistance = false` removes the table, stops
+  `dnsmasq` and deletes its files within one cycle.
+- The controller refuses it on Captive Portal and IoT-optimised WLANs; openUF enforces nothing extra.
+- Costs a `dnsmasq` process (~270 KB binary, one more resident process) and nothing when off.
+
+Check it:
+
+```sh
+nft list table bridge openuf_dnsassist     # one prerouting rule per WLAN interface, one output rule
+pgrep -f openuf-dnsassist.conf             # the private dnsmasq
+cat /tmp/openuf-dnsassist.conf             # its upstream order
+logread | grep dnsassist
+```
+
+Tested on one board (Xiaomi AX3000T, OpenWrt 25.12.5) with UDP and TCP from a client, a cache hit on
+the repeat query, failover when the AP's path to the gateway's DNS was blocked, and the full teardown.
+Not tested: Auto mode on hardware, and a second board family.
+
 ### L2 hardening: BPDU and VLAN-tag drop on the SSIDs
 
 Every full push also carries an `ebtables.*` block, the literal ebtables fragments stock
@@ -2050,6 +2113,9 @@ grep -o '"mac":"[^"]*"' /etc/openuf/state.json # openUF's identity
 | `logread` is mostly `BEACON-RESP-RX` hex lines | hostapd logging each 802.11k beacon report openUF asked a client for. Raise `rrm_request_interval` (3600 s by default; older `conf.lua` files set 600), or set `rrm_enrichment = false` |
 | A 5 GHz radio left its DFS channel and the controller logged nothing | The radar event comes off hostapd's control socket, so it needs a monitor attached: `pgrep -f '[h]ostapd_cli .*-a /tmp/openuf-bresp.sh'` must list one per BSS, and `hostapd-utils` must be installed. `grep DFS- /tmp/openuf-rrm.jsonl` right after a hostapd start on a DFS channel should show the CAC pair; if that is empty the monitors are not running. openUF logs `inform: DFS radar detected on channel …` for every event it reports |
 | A radio's Ch. Util reads 0 % | Usually true: it is the busy share of the operating channel since the previous inform (~10 s), rounded to whole percent like UniFi firmware, so a quiet 5 GHz cell at 0.4 % shows 0. Check with two `iw dev <ifname> survey dump` readings 10 s apart (`[in use]` entry: Δ`channel busy time` / Δ`channel active time`). Before 2026-10-13 openUF sent the average since the radio came up, which hid every spike |
+| The controller says "Some access points do not support DNS Assistance" | The AP does not claim `fw3_caps` `0x8`: `dns_assistance = true` is missing from `conf.lua`, `/usr/sbin/dnsmasq` is not installed, or openUF was not restarted afterwards |
+| DNS Assistance is on but clients are not redirected (no `bridge openuf_dnsassist` table) | `logread | grep dnsassist` names the cause: the WLAN is on a VLAN bridge, the AP has no IPv4 nameserver, `dnsmasq` did not start (is another one holding port 5354, is the binary there), or `nft` rejected a statement (`kmod-nft-bridge`) |
+| Some clients on a DNS Assistance WLAN bypass it | Only queries for the AP's first nameserver are steered. A client with another DNS server (DHCP option, hardcoded, DoH/DoT, IPv6) is not touched; see [§ DNS Assistance](#dns-assistance-opt-in) |
 | Locate/LED does nothing | `dev.conf.led` is `nil` in your modelmap — set it to a path from `ls /sys/class/leds` |
 | JSON decode error in controller logs | AES key mismatch — try `syswrapper.sh reset-inform` |
 | `inform: parse error: refusing a CBC response to a GCM inform` (or the reverse) | The answer did not come in the mode the inform went out in, which the UniFi firmware refuses too. A real controller answers in the inform's own mode, so look for something else answering on the inform port. If it follows a changed GCM backend, `use_gcm` in `state.json` and `lua -e 'print(dofile("/opt/openuf/crypto.lua").gcm_available())'` (cwd `/opt/openuf`) tell you which mode goes out |

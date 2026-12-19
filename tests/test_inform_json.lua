@@ -2539,6 +2539,34 @@ return {
 		end
 	},
 	{
+		name = "inform json: fw3_caps 0x8 (DNS Assistance) is claimed only on opt-in with dnsmasq installed",
+		fn = function()
+			-- supportsDnsAssistance() is hasFirmware3Capability(8) (10.6.106).
+			-- A default install must look exactly as it did: no fw3_caps field.
+			local da = inform._dnsassist
+			local orig = da._exists
+			local function json(cfg)
+				inject_sysinfo()
+				local st = {authkey = state.DEFAULT_KEY, inform_url = "http://10.0.0.1:8080/inform",
+					mac = "aa:bb:cc:dd:ee:ff"}
+				return cjson.decode(inform.build_json(st, cfg, ufhw))
+			end
+			local ok, err = pcall(function()
+				da._reset()
+				da._exists = function() return true end
+				assert_nil(json(nil).fw3_caps, "no cfg: not claimed")
+				assert_nil(json({config = {}}).fw3_caps, "default off: not claimed")
+				assert_eq(json({config = {dns_assistance = true}}).fw3_caps, 0x8, "opted in: claimed")
+				da._reset()
+				da._exists = function() return false end
+				assert_nil(json({config = {dns_assistance = true}}).fw3_caps, "no dnsmasq: not claimed")
+			end)
+			da._exists = orig
+			da._reset()
+			if not ok then error(err, 0) end
+		end
+	},
+	{
 		-- supportsRoamTopologyStats() is hasWifiCapability2(8192) (10.6.106).
 		-- With it the controller takes roams only from this AP's roam reports,
 		-- so it is claimed exactly while those are sent: when the controller

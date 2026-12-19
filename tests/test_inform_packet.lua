@@ -3031,6 +3031,54 @@ return {
 		end
 	},
 	{
+		name = "inform packet: DNS Assistance Manual carries its servers, Auto none, Off nothing",
+		fn = function()
+			-- The three keys the controller's emitter writes (config/VAZShipWTNxlo,
+			-- 10.6.106): both status keys together, servers in Manual mode only.
+			local base = "aaa.1.ssid=openuf-test\naaa.1.wpa=2\n"
+				.. "wireless.1.ssid=openuf-test\nwireless.1.parent=radio0\n"
+			local function vap(extra)
+				local _, v = inform._parse_wifi_system_cfg(base .. extra)
+				return v[1]
+			end
+			local manual = vap("wireless.1.dns_cache.status=enabled\n"
+				.. "wireless.1.dns_bypass.status=enabled\n"
+				.. "wireless.1.dns_bypass.servers=198.51.100.7,198.51.100.8\n")
+			assert_eq(manual.dns_assist.servers[1], "198.51.100.7", "first server")
+			assert_eq(manual.dns_assist.servers[2], "198.51.100.8", "second server, wire order")
+			local auto = vap("wireless.1.dns_cache.status=enabled\n"
+				.. "wireless.1.dns_bypass.status=enabled\n")
+			assert_not_nil(auto.dns_assist, "Auto is on")
+			assert_nil(auto.dns_assist.servers, "with no servers: dnsassist picks its own")
+			assert_nil(vap("").dns_assist, "Off sends no keys and parses to nil")
+		end
+	},
+	{
+		name = "inform packet: DNS Assistance drops a malformed or third server, by name",
+		fn = function()
+			local sys_cfg = "aaa.1.ssid=openuf-test\naaa.1.wpa=2\n"
+				.. "wireless.1.ssid=openuf-test\nwireless.1.parent=radio0\n"
+				.. "wireless.1.dns_cache.status=enabled\n"
+				.. "wireless.1.dns_bypass.status=enabled\n"
+				.. "wireless.1.dns_bypass.servers=1.1.1.1;reboot,198.51.100.7,198.51.100.8,198.51.100.9\n"
+			local vap_table
+			local orig, buf = io.stderr, {}
+			io.stderr = {write = function(_, ...)
+				for _, x in ipairs({...}) do buf[#buf + 1] = tostring(x) end
+			end}
+			local ok, err = pcall(function() _, vap_table = inform._parse_wifi_system_cfg(sys_cfg) end)
+			io.stderr = orig
+			if not ok then error(err, 0) end
+			local srv = vap_table[1].dns_assist.servers
+			assert_eq(#srv, 2, "capped at the controller's own limit of two")
+			assert_eq(srv[1], "198.51.100.7", "the injected entry is skipped")
+			assert_eq(srv[2], "198.51.100.8", "and the next two kept")
+			local logged = table.concat(buf)
+			assert_contains(logged, "reboot", "the bad one is named")
+			assert_contains(logged, "198.51.100.9", "and so is the surplus one")
+		end
+	},
+	{
 		name = "inform packet: _parse_wifi_system_cfg leaves bcfilt fields nil when absent",
 		fn = function()
 			local sys_cfg = "aaa.1.ssid=openuf-test\naaa.1.wpa=2\n"

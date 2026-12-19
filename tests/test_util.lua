@@ -168,6 +168,20 @@ return {
 		end
 	},
 	{
+		name = "util: is_ipv4 takes dotted quads and nothing looser",
+		fn = function()
+			for _, ok in ipairs({"192.0.2.1", "0.0.0.0", "255.255.255.255", "8.8.8.8"}) do
+				assert_true(util.is_ipv4(ok), ok)
+			end
+			for _, bad in ipairs({"1.2.3", "1.2.3.4.5", "1.2.3.256", "01.2.3.4", "1.2.3.04",
+				"1.2.3.4 ", "a.b.c.d", "1.2.3.4;ls", "", "1111.2.3.4"}) do
+				assert_false(util.is_ipv4(bad), bad)
+			end
+			assert_false(util.is_ipv4(nil), "nil")
+			assert_false(util.is_ipv4(1234), "number")
+		end
+	},
+	{
 		name = "util: every module shares the one loaded copy",
 		fn = function()
 			-- Loading a module must not dofile util.lua again: one copy per

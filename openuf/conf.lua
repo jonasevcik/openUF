@@ -87,6 +87,17 @@ config = {
 	-- remove the table.
 	assoc_tracker = true,
 
+	-- DNS Assistance (controller: WLAN -> Advanced -> DNS Assistance). OFF by
+	-- default, because while on it takes over the DNS of every client on the
+	-- WLANs that enable it: openUF runs a private dnsmasq on the AP (the
+	-- `dnsmasq` package, which this needs) and steers those clients' queries
+	-- for the AP's own resolver (the first nameserver in its resolv.conf, the
+	-- gateway) to it, falling back to other servers when that one fails.
+	-- Set true, install dnsmasq, restart openUF, then enable the setting on a
+	-- WLAN. Only WLANs on the bridge that holds the AP's address are served,
+	-- and a query to any other resolver is left alone. See USAGE.md.
+	dns_assistance = false,
+
 	-- Roaming Assistant (controller: WLAN -> Advanced, 5 GHz): how much louder,
 	-- in dB, another AP must hear a weak client before openUF moves it there.
 	-- The threshold itself comes from the controller.

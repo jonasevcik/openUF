@@ -50,6 +50,7 @@ local sysconf   = _require_sibling("sysconf")
 local l2guard   = _require_sibling("l2guard")
 local airtime   = _require_sibling("airtime")
 local assoctrack = _require_sibling("assoctrack")
+local dnsassist = _require_sibling("dnsassist")
 local guestportal = _require_sibling("guestportal")
 local satisfaction = _require_sibling("satisfaction")
 local minrssi   = _require_sibling("minrssi")
@@ -93,6 +94,7 @@ M._airtime    = airtime
 M._sysconf    = sysconf
 M._l2guard    = l2guard
 M._assoctrack = assoctrack
+M._dnsassist  = dnsassist
 M._guestportal = guestportal
 M._satisfaction = satisfaction
 M._stun      = stun
@@ -2320,6 +2322,18 @@ function M.build_json(st, cfg, ufhw)
 		-- as a bare ip/port/secret, indistinguishable from a plaintext one,
 		-- and its shared secret goes out in the clear.
 		fw2_caps         = hs20_ok and 0x80000 or 0,
+		-- fw3_caps, a FOURTH firmware bitmask (hyFnQ.hasFirmware3Capability
+		-- reads the field "fw3_caps"); absent reads as 0, so it is sent only
+		-- while the one bit is claimed.
+		--
+		-- Bit 0x8 (8): supportsDnsAssistance(). Gates the per-WLAN DNS
+		-- Assistance keys (dns_cache / dns_bypass), which dnsassist.lua
+		-- honours with a private dnsmasq. Claimed only when conf.lua's
+		-- dns_assistance is on AND dnsmasq is installed: without the bit the
+		-- controller says "Some access points do not support DNS Assistance"
+		-- and pushes nothing, which is the honest answer for a box that cannot
+		-- do it. Off by default; see USAGE.md for what it changes.
+		fw3_caps         = (M._dnsassist and M._dnsassist.supported(cfg)) and 0x8 or nil,
 		-- Device-level (not per-radio -- see radio_table_stats above)
 		-- Device-level Experience: the VAP scores weighted by their client
 		-- counts (calc_ap_satisfaction, see satisfaction.lua). The controller
@@ -3603,6 +3617,31 @@ function M._parse_wifi_system_cfg(sys_raw)
 				end
 			end
 
+			-- "DNS Assistance" (fw3_caps 0x8, so only when openUF claimed it; see
+			-- dnsassist.lua). Per WLAN, on 10.6.106:
+			--   wireless.<n>.dns_cache.status=enabled
+			--   wireless.<n>.dns_bypass.status=enabled
+			--   wireless.<n>.dns_bypass.servers=<ip>,<ip>   (Manual mode only)
+			-- Off sends none of it. {servers = nil} is Auto: the controller names
+			-- no fallback server, so dnsassist.lua picks its own. The servers
+			-- become dnsmasq `server=` lines, so each must be a dotted quad; a
+			-- malformed one is named and dropped, and at most two are kept (the
+			-- controller's own limit, API_ERROR_DNS_ASSISTANCE_TOO_MANY_SERVERS).
+			local dns_on
+			if _wire_bool(w["dns_cache.status"]) or _wire_bool(w["dns_bypass.status"]) then
+				dns_on = {}
+				for ip in tostring(w["dns_bypass.servers"] or ""):gmatch("[^,%s]+") do
+					if not util.is_ipv4(ip) then
+						io.stderr:write(("inform: dns assistance: ignoring server %q\n"):format(ip))
+					elseif #(dns_on.servers or {}) < 2 then
+						dns_on.servers = dns_on.servers or {}
+						dns_on.servers[#dns_on.servers + 1] = ip
+					else
+						io.stderr:write(("inform: dns assistance: ignoring third server %s\n"):format(ip))
+					end
+				end
+			end
+
 			-- Private Pre-Shared Keys: several passphrases on one SSID, each
 			-- landing its client on its own VLAN. Pushed only to a device
 			-- claiming wifi_caps 0x100000 (see build_json). Captured on 10.4.57:
@@ -4026,6 +4065,8 @@ function M._parse_wifi_system_cfg(sys_raw)
 					bcfilt_enabled        = _wire_bool(w["bcfilt.status"]),
 					bcfilt_macs           = bcfilt_macs,
 					bcfilt_bypass         = bcfilt_bypass,
+					-- DNS Assistance (dnsassist.lua): nil off, {} Auto, {servers} Manual.
+					dns_assist            = dns_on,
 					-- wireless.<n>.multicast.suppressor: "Multicast Suppression"
 					-- (Settings -> WiFi -> [WLAN] -> Advanced). CONFIRMED live
 					-- 2026-10-27 in the lab, on both band entries of the WLAN, once
@@ -7336,6 +7377,8 @@ function M._tick(st, cfg, ufhw, ctx)
 	pcall(M._guest_wg_resync, st)
 	pcall(M._hairpin_resync)
 	pcall(M._usteer_filter_resync)
+	-- DNS Assistance: one /proc read while its redirect is up (dnsassist.lua).
+	if M._dnsassist then pcall(M._dnsassist.watch) end
 	-- The blocker's rules for the VAPs of a radio netifd finished bringing
 	-- up after the ruleset was built (a push's `wifi reload`, boot).
 	if ufuci and ufuci.blocker_resync then pcall(ufuci.blocker_resync) end
@@ -7525,6 +7568,8 @@ function M.run(cfg, ufhw)
 	-- openUF has never provisioned, and none of them may stop the daemon. A
 	-- VAP whose radio netifd has not brought up yet gets its rules from the
 	-- heartbeat's blocker_resync once it has.
+	-- The opt-in decides what the reapply below may build (dnsassist.lua).
+	if M._dnsassist then M._dnsassist.supported(cfg) end
 	if M._ucihelper and M._ucihelper.reapply_runtime_rules then
 		local ok_rt, err_rt = pcall(M._ucihelper.reapply_runtime_rules)
 		if not ok_rt then

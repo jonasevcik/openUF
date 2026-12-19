@@ -60,6 +60,21 @@ function M.is_mac(s)
 	return type(s) == "string" and s:match("^%x%x:%x%x:%x%x:%x%x:%x%x:%x%x$") ~= nil
 end
 
+-- A dotted-quad IPv4 address, each octet 0-255 with no leading zeros ("010"
+-- reads as octal in some parsers). Anything spliced into an nft rule or a
+-- resolver list passes this first.
+function M.is_ipv4(s)
+	if type(s) ~= "string" then return false end
+	local a, b, c, d = s:match("^(%d+)%.(%d+)%.(%d+)%.(%d+)$")
+	if not a then return false end
+	for _, o in ipairs({a, b, c, d}) do
+		if #o > 3 or (#o > 1 and o:sub(1, 1) == "0") or tonumber(o) > 255 then
+			return false
+		end
+	end
+	return true
+end
+
 -- A netdev name safe to splice into a command: IFNAMSIZ allows 15 characters.
 -- No leading "-", which ip/iw/tc/hostapd_cli would read as an option, and not
 -- "." or "..", which the kernel refuses and which walk out of /sys/class/net.
