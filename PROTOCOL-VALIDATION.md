@@ -725,6 +725,37 @@ wire from both the lab and the UCG Ultra, with the same value on both radios.
   unknown sender with `iapp_key` as their secret, and `pmk_r1_push` then goes to every peer
   learned this way.
 
+**Firmware 6.x** (firmware-confirmed for U7PG2 6.8.2, `ubntbox` and `wpad` disassembled; BZ2
+4.3.28's `wpad` strings show stock framing, not disassembled):
+
+- `ubntbox` also writes the wildcard key holders, keyed with the same secret:
+  `r0kh=ff:ff:ff:ff:ff:ff * <iapp_key>` and `r1kh=00:00:00:00:00:00 00:00:00:00:00:00 <iapp_key>`
+  (both read `aaa.<n>.iapp_key`), plus `iapp_key=`, `wlan_id=` and `ft_r0_key_lifetime`. It no
+  longer writes `r1_key_holder`, so the R1KH-ID is the BSSID, as in stock hostapd.
+- `wpad` carries the PMK-R1 exchange on hostapd's RRB-OUI (ethertype 0x88b7, `FT OLDKEY` key
+  expansion, pull/response/push/sequence messages), with 12 bytes of AP addresses added after the
+  type byte:
+
+  | Framing | Payload after the Ethernet header |
+  |---|---|
+  | stock hostapd | `00 13 74 00 01` · type · auth_len · auth TLVs · AES-SIV |
+  | UniFi 6.x | `00 13 74 00 01` · type · **src AP (6) · dst AP (6)** · auth_len · auth TLVs · AES-SIV |
+
+  The sender (`0x48f554`) uses the device's interface MAC as the Ethernet source and puts its BSSID
+  in the payload. Stock hostapd takes the AP addresses from the Ethernet header instead. The receiver
+  (`eth_p_rx`, `0x452c3a`) reads src AP at offset 20, dst AP at 26 and the payload at 32. It passes them
+  unchanged to hostapd's own `wpa_ft_rrb_oui_rx` (`0x47c7ce`).
+- Unicast RRB frames are addressed by learning. `eth_p_rx` records the Ethernet source of every
+  source AP it hears in a 32-entry table. Once an entry exists, only its timestamp is refreshed. When
+  the table is full, the oldest 10 % are dropped. A unicast send resolves its destination AP through
+  explicit `r0kh`/`r1kh` entries or that table. If the destination was never heard from, the send is
+  dropped (`eth_p_oui_send: unknown dest`). Broadcast pulls go out regardless.
+- The roam announcement (`UBNT_ROAM`) is still sent on ethertype 0x890d, to `01:80:c2:00:00:1c`, from
+  the sender in `0x469294`. The frame is 64 bytes:
+  `01 f0 1a 00` · BSSID · `wlan_id` (2) · AES key wrap with `iapp_key` of (LE32 seconds · STA MAC ·
+  14 zero bytes) · 20 zero bytes. A peer that receives it disassociates that STA
+  (`Receive UBNT_ROAM … and disassoc it`).
+
 So UniFi APs **learn** their key holders at runtime, and the shared secret is the controller's
 random per-WLAN key.
 
@@ -739,12 +770,29 @@ four FT BSSes' `/var/run/hostapd-phy*.conf`. Stock hostapd's `wpa_ft_push_pmk_r1
 whose address or ID is all zeroes, so the wildcard entry never receives a push; a peer gets
 pushes once it has been learned from its first pull (`wpa_ft_rrb_add_r1kh`, kept for
 `rkh_pos_timeout`, a day by default), which is close to the firmware's learned-peer push.
-`r1_key_holder` stays unset so hostapd uses the BSSID, because the firmware's fixed
-`020055424e54` would give every AP the same R1KH-ID.
+`r1_key_holder` stays unset so hostapd uses the BSSID, because 4.0.15's fixed `020055424e54`
+would give every AP the same R1KH-ID. 6.x leaves it unset as well.
 
-The mobility domain deliberately keeps openUF's own hash, not UniFi's: stock hostapd cannot
-speak the learned-peer RRB messages, so FT between openUF and a real UAP cannot work, and a
-shared mobility domain would only make clients try it.
+**Interop with a UniFi AP.** Against 4.0.15 and older firmware, stock hostapd cannot work: those
+builds use only the 0x890d messages. Against 6.x, both sides share the key holders, the key, the
+messages and the encryption. They differ only in the 12 address bytes, so each side misparses the
+other's frames. FT between OpenWrt and a 6.x UniFi AP would need:
+
+- the same mobility domain: UniFi's `wlan_id` hash of the SSID, not OpenWrt's;
+- a framing shim on the OpenWrt side. Stock hostapd can send its RRB traffic to a private interface
+  with `ft_iface`. Outbound, the shim inserts src AP (the sending BSSID) and dst AP (hostapd's
+  Ethernet destination). Inbound, it strips them and rewrites the Ethernet header to those
+  addresses, because hostapd authenticates (AES-SIV AD) and learns peers on the Ethernet source;
+- the shim to send from the BSSID. The UniFi AP then learns that address and unicasts its replies
+  there, and the bridge delivers them locally because the BSSID belongs to one of its ports;
+- optionally, `UBNT_ROAM` in both directions. Without it, a UniFi AP keeps a client that roamed to
+  OpenWrt listed until its own timers expire.
+
+The shim was lab-validated in an OpenWrt 25.12 container. AES-SIV frames decrypted in both
+directions after translation, and a `UBNT_ROAM` payload built from the layout above was
+byte-identical to an independent RFC 3394 wrap. It has not been run against a real UniFi AP. The
+ARM64 U6/U7 images are unreadable, so none of this is confirmed for them. openUF does not do
+this: it keeps its own mobility domain, so clients never attempt FT towards a UniFi AP.
 
 **Cross-AP FT with the controller's key is confirmed** on hardware: a plain `bss_tm_req` was
 declined (status 6, no suitable candidate), and with `disassoc_imminent` the client accepted
