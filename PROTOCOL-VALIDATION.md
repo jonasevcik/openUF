@@ -898,6 +898,17 @@ emitter to tell the two apart before concluding anything.
 - **"Scanning…" on the Airtime Scan panel stays until a page reload**, because the panel holds
   the AP object it loaded with and nothing a device reports reaches it.
 
+### The reported firmware version gates no pushed key
+
+U6 joined the U7 software track at 8.8.11 (see the Ubiquiti release notes), so a U6IW that reports
+8.8.x could in principle unlock new controller features. It does not: the `system_cfg` pushed
+to the lab AP is identical (313 lines, `cfgversion` aside) at `fw.ver` 6.8.2.15592 and
+8.8.16.20189, on 10.6.106 with a WPA2 WLAN carrying DNS Assistance and Multicast Suppression.
+The controller's own version checks in `com.ubnt.data.hyFnQ` top out at 6.2.1, and every feature
+in the 8.6 to 8.8 release notes is behind a capability bit the AP claims (DNS Assistance:
+`fw3_caps` `0x8`, [WIRE-REFERENCE](docs/WIRE-REFERENCE.md)), or is AP-internal. Lab-validated
+only; the `fw.ver` bump itself is live-confirmed on both APs (2026-12-19).
+
 ---
 
 ## Decompiling the controller

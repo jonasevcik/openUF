@@ -13,14 +13,16 @@ uap = {
 	model			= "U6IW",
 	fw				= {
 		pre			= "U6IW.",
-		-- Matches the real U6IW release firmware (v6.8.2+15592) as of
-		-- 2026-07 -- confirmed directly against a live controller's own
-		-- autoupdate-check log ("firmware[U6IW] new version (6.8.2.15592)
-		-- is available") during Stage 2c validation. An older ver here
-		-- makes the controller show a spurious "device has an update"
-		-- offer for a fake AP with no real firmware to install.
-		ver			= "6.8.2.15592",	-- format M.m.p.build — tune for your controller
-		buildtime	= "260211.2010",	-- format YYMMDD.HHMM
+		-- Matches the real U6IW release firmware (v8.8.16+20189, the
+		-- fw-update.ui.com catalog's newest "release" build as of 2026-12;
+		-- ubnt_version tag BZ.ipq50xx_8.8.16+20189.261123.0858). The
+		-- controller compares this string with its own catalog; an older
+		-- ver makes it show a spurious "device has an update" offer for a
+		-- fake AP with no real firmware to install (seen 2026-12-19, when
+		-- 8.8.14/8.8.16 replaced 6.8.2 as the U6IW catalog's newest).
+		-- Bump it whenever the catalog moves.
+		ver			= "8.8.16.20189",	-- format M.m.p.build — tune for your controller
+		buildtime	= "261123.0858",	-- format YYMMDD.HHMM
 		factoryver	= "6.5.28"
 	},
 	bootver			= "",

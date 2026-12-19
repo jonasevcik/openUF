@@ -1919,7 +1919,9 @@ A **strict, unnormalized `StringUtils.equals`** — no prefix stripping, no nume
 Sending `"U6IW.6.8.2.15592"` never matches `"6.8.2.15592"`, so the "Update Available" banner
 is permanent regardless of the actual firmware version. The catalog's version is confirmed
 bare by the controller's own startup log: `firmware[U6IW] new version (6.8.2.15592) is
-available`. `fw.pre` (`"U6IW."`) remains correct and untouched in `announce.lua`'s L2
+available`. The banner also returns whenever the catalog's newest `release` build moves past
+the model's `fw.ver` (8.8.16.20189 on 2026-12-07, live-confirmed gone on both APs 2026-12-19);
+`fw-update.ui.com/api/firmware` lists the current build. `fw.pre` (`"U6IW."`) remains correct and untouched in `announce.lua`'s L2
 discovery "firmware version verbose" TLV — a different protocol surface. Do not reuse it here.
 
 ### Capability bitmasks
