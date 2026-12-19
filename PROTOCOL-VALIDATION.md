@@ -909,6 +909,28 @@ in the 8.6 to 8.8 release notes is behind a capability bit the AP claims (DNS As
 `fw3_caps` `0x8`, [WIRE-REFERENCE](docs/WIRE-REFERENCE.md)), or is AP-internal. Lab-validated
 only; the `fw.ver` bump itself is live-confirmed on both APs (2026-12-19).
 
+### DNS Assistance needs no NAT
+
+openUF implements it as an opt-in private `dnsmasq` plus a stateless bridge-family rewrite
+([USAGE](USAGE.md#dns-assistance-opt-in)). What stock does with the keys is unknown (U6/U7
+ARM64 firmware is opaque), so the semantics come from the controller's tooltip.
+
+- **Xiaomi AX3000T, OpenWrt 25.12.5 (kernel 6.12, nft 1.1.6), 2026-12-19:** `add chain ... type nat`
+  fails in the `ip` and `inet` families (no `kmod-nft-nat`), and `br_netfilter` is absent, so a DNAT
+  is impossible. A `bridge`-family `prerouting` rule at `dstnat` priority that sets `ether daddr` to
+  the bridge, `meta pkttype host`, `ip daddr` to the AP and the destination port to 5354, with an
+  `output` rule undoing it on the reply (`ip saddr`, `sport 53`), carried UDP and TCP end to end with
+  nft fixing the checksums. No conntrack, so the reply cannot know whom the client asked: one
+  resolver (the first in the AP's `resolv.conf`) is intercepted.
+- **Controller 11.1.61 on the real gateway:** a WLAN with DNS Assistance Manual was applied with no
+  Force Provision, and the redirect was up ~12 s later. The lab controller (10.6.106) pushes the same
+  three keys (`handle_response failed` 0).
+- **Client on the WLAN:** UDP and TCP queries to the gateway were answered with the gateway as source,
+  the repeat query came from cache, and with the AP's path to the gateway's DNS blocked `dnsmasq`
+  answered through 1.1.1.1. Mode Off removed the table, process and files within 30 s.
+- **Not covered:** Auto mode and the 2.4 GHz VAP on hardware, more than one client, any board but this
+  one. The living-room AP does not run it (6 MB overlay); it stays opted out.
+
 ---
 
 ## Decompiling the controller
@@ -957,28 +979,6 @@ passing normally.
 | Class | Role |
 |---|---|
 | `com.ubnt.service.devmgr.l.MiVjHefaf` | Inform handler / adoption state machine; the provisioning gate; upgrade-offer gate |
-### DNS Assistance needs no NAT
-
-openUF implements it as an opt-in private `dnsmasq` plus a stateless bridge-family rewrite
-([USAGE](USAGE.md#dns-assistance-opt-in)). What stock does with the keys is unknown (U6/U7
-ARM64 firmware is opaque), so the semantics come from the controller's tooltip.
-
-- **Xiaomi AX3000T, OpenWrt 25.12.5 (kernel 6.12, nft 1.1.6), 2026-12-19:** `add chain ... type nat`
-  fails in the `ip` and `inet` families (no `kmod-nft-nat`), and `br_netfilter` is absent, so a DNAT
-  is impossible. A `bridge`-family `prerouting` rule at `dstnat` priority that sets `ether daddr` to
-  the bridge, `meta pkttype host`, `ip daddr` to the AP and the destination port to 5354, with an
-  `output` rule undoing it on the reply (`ip saddr`, `sport 53`), carried UDP and TCP end to end with
-  nft fixing the checksums. No conntrack, so the reply cannot know whom the client asked: one
-  resolver (the first in the AP's `resolv.conf`) is intercepted.
-- **Controller 11.1.61 on the real gateway:** a WLAN with DNS Assistance Manual was applied with no
-  Force Provision, and the redirect was up ~12 s later. The lab controller (10.6.106) pushes the same
-  three keys (`handle_response failed` 0).
-- **Client on the WLAN:** UDP and TCP queries to the gateway were answered with the gateway as source,
-  the repeat query came from cache, and with the AP's path to the gateway's DNS blocked `dnsmasq`
-  answered through 1.1.1.1. Mode Off removed the table, process and files within 30 s.
-- **Not covered:** Auto mode and the 2.4 GHz VAP on hardware, more than one client, any board but this
-  one. The living-room AP does not run it (6 MB overlay); it stays opted out.
-
 | `com.ubnt.service.devmgr.PGOcbDWlbnYQdFW` | `uap`/`uacc` state processor — `radio_table`, `port_table`, `scan_radio_table` ingestion |
 | `com.ubnt.service.devmgr.tFhABnrHYJqvjaoEa` | Sibling state processor; power/PoE field copy; `radio_caps` passthrough |
 | `com.ubnt.service.devmgr.c.KHUkYjHujLgFBD` | vapInformProcessor — filters `vap_table`, copies `sta_table` attrs |
@@ -1242,6 +1242,10 @@ list comes from the `fw-update.ui.com` firmware API.
 
 ## Dead ends — do not re-attempt
 
+- **DNAT for DNS Assistance on the AX3000T.** The kernel has no NAT chain type (no `kmod-nft-nat`)
+  and bridged frames never reach the `ip` hooks (no `br_netfilter`), so a `nat` table cannot be
+  created at all. The stateless bridge rewrite in
+  [DNS Assistance needs no NAT](#dns-assistance-needs-no-nat) is what works.
 - **Extracting the AP→controller protocol from U6-InWall firmware.** The official image
   (`v6.8.2+15592`, md5 `0fec04452cadd2d025777d36ab2974ea`) is a **kernel-only OTA delta**: its
   GPT has 5 partitions of which only `HLOS` has data, and there is no system/rootfs/application
@@ -1266,7 +1270,3 @@ list comes from the `fw-update.ui.com` firmware API.
 - **Hand-editing UCI-mock JSON or `state.json` to fake a lab result.** See
   [the minidev cache](#the-minidev-cache-never-sees-external-writes) and the mock's one-way
   dump: nothing read that way reproduces.
-- **DNAT for DNS Assistance on the AX3000T.** The kernel has no NAT chain type (no `kmod-nft-nat`)
-  and bridged frames never reach the `ip` hooks (no `br_netfilter`), so a `nat` table cannot be
-  created at all. The stateless bridge rewrite in
-  [DNS Assistance needs no NAT](#dns-assistance-needs-no-nat) is what works.
