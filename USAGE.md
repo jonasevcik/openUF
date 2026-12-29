@@ -57,7 +57,8 @@ re-executes and comes back at the next boot.
 > AES-128-GCM-encrypted inform; a device that can only do CBC stays stuck at
 > "Adopting" indefinitely. openUF's GCM support needs a `lua-openssl` build with
 > AEAD/GCM available — the `openssl-util` CLI fallback above is CBC-only and will
-> not get you adopted. See docs/WIRE-REFERENCE.md's "The GCM provisioning gate".
+> not get you adopted. OpenWrt 24.10's `lua-openssl` 0.8.5 works too
+> ([why it needs care](PROTOCOL-VALIDATION.md#lua-openssl-085-cannot-pass-gcm-aad)). See docs/WIRE-REFERENCE.md's "The GCM provisioning gate".
 
 There is no Lua zlib binding in the OpenWrt 25.12 feeds. openUF therefore sends
 inform payloads uncompressed and decompresses zlib-compressed controller

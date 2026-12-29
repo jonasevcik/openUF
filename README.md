@@ -45,7 +45,7 @@ in [docs/WIRE-REFERENCE.md](docs/WIRE-REFERENCE.md), and how to configure each f
 |---|---|
 | L2 UDP discovery (port 10001) | ✅ The periodic announce the controller adopts from. The same process also **answers** the UniFi app, WiFiman's Discovery tab and the Device Discovery Tool, by broadcast, unicast or the `233.89.188.1` multicast group. IPv6 (`ff02::1`) probes are not answered. ⚠️ Lab-validated only — the home APs run `l2_announce = false`, which turns the responder off with the broadcast |
 | TNBU inform protocol | ✅ AES-128-CBC and AES-128-GCM |
-| AES-128-GCM | ✅ **Required**: the controller will not finish provisioning a device until it receives a genuine GCM inform. Needs a GCM-capable `lua-openssl` build |
+| AES-128-GCM | ✅ **Required**: the controller will not finish provisioning a device until it receives a genuine GCM inform. Needs a GCM-capable `lua-openssl`; 24.10's 0.8.5 works through openUF's own tag correction (⚠️ test vectors only, no 24.10 device adopted) |
 | L2 adoption (SSH `syswrapper.sh set-adopt`) | ✅ Completes to **Connected** |
 | L3 adoption (`set-inform`, no SSH) | ✅ The controller skips SSH and delivers the new authkey in the `setparam` `mgmt_cfg`; openUF accepts it only while unadopted. It chooses this path when it has *not* discovered the device by broadcast, which is what `config.l2_announce = false` is for — a same-subnet device that cannot accept an SSH login needs it |
 | Zero-touch bootstrap adoption | ✅ Optional (`install.sh install --bootstrap-adopt`) — a locked-down, non-root SSH account auto-disabled after adoption |

@@ -47,6 +47,20 @@ themselves are additionally confirmed on real hardware.
 
 ---
 
+## `lua-openssl` 0.8.5 cannot pass GCM AAD
+
+OpenWrt 24.10.8 ships `lua-openssl` 0.8.5, whose `ctx:update()` has no AAD flag: the 40-byte
+header is encrypted as plaintext, so ciphertext and tag are both wrong and openUF's own
+encrypt → decrypt round trip fails. openUF probes for it and corrects the tag instead
+(`crypto.lua`); on the 24.10.8 rootfs the result matches the pycryptodome vector. 25.12.0
+(0.9.2) takes the flag. First reported with a failed adoption by the yesrab/openUF fork.
+Re-check (on 24.10 both lines take openUF's path, so both must equal the vector in
+`tests/test_crypto.lua`; the suite does that):
+
+    docker run --rm -v "$PWD":/repo:ro openwrt/rootfs:x86-64-24.10.8 sh -c 'mkdir -p /var/lock /var/run
+      opkg update && opkg install lua lua-cjson luasocket lua-openssl luabitop libuci-lua
+      cp -r /repo /tmp/r && cd /tmp/r && OPENUF_REQUIRE_GCM=1 lua tests/run_tests.lua | grep -E "GCM|Results"'
+
 ## Validation environment
 
 Everything in this section is about `tools/validation/`, not about openUF's product code. Real

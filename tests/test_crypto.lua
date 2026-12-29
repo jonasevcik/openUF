@@ -189,6 +189,84 @@ return {
 		end
 	},
 	{
+		-- lua-openssl 0.8.5 (OpenWrt 24.10) has no AAD argument on update():
+		-- it encrypts the header as plaintext, so every inform is corrupt and
+		-- the device never adopts. _no_aad_flag forces the path openUF takes
+		-- there; it has to produce the same bytes as OpenSSL's own AAD.
+		name = "crypto: GCM without lua-openssl's AAD flag matches the reference",
+		fn = function()
+			if not crypto.gcm_available() then
+				if os.getenv("OPENUF_REQUIRE_GCM") == "1" then
+					error("OPENUF_REQUIRE_GCM=1 but no GCM backend -- CI must install lua-openssl")
+				end
+				print("SKIP  GCM no-AAD-flag path (no backend)")
+				return
+			end
+			local key = "000102030405060708090a0b0c0d0e0f"
+			local iv = crypto.hex_to_bin("101112131415161718191a1b1c1d1e1f")
+			local function bytes(n, step)
+				local t = {}
+				for i = 0, n - 1 do t[#t + 1] = string.char((i * step) % 256) end
+				return table.concat(t)
+			end
+			-- Lengths around the block boundaries, for the header and the body,
+			-- and a body with many bits set in its block count.
+			for _, alen in ipairs({1, 16, 17, 40}) do
+				for _, plen in ipairs({0, 1, 16, 17, 255, 4096, 21601}) do
+					local aad, pt = bytes(alen, 7), bytes(plen, 13)
+					local ct, tag = crypto.aes_gcm_encrypt(key, iv, pt, aad)
+					crypto._no_aad_flag = true
+					local ok, sct, stag = pcall(crypto.aes_gcm_encrypt, key, iv, pt, aad)
+					local ok2, back = pcall(crypto.aes_gcm_decrypt, key, iv, ct, tag, aad)
+					local bad = pcall(crypto.aes_gcm_decrypt, key, iv, ct, tag,
+						aad:sub(1, -2) .. string.char((aad:byte(-1) + 1) % 256))
+					crypto._no_aad_flag = nil
+					local at = "aad " .. alen .. ", body " .. plen
+					assert_true(ok, at .. ": encrypt: " .. tostring(sct))
+					assert_bytes_eq(sct, ct, at .. ": ciphertext")
+					assert_bytes_eq(stag, tag, at .. ": tag")
+					assert_true(ok2, at .. ": decrypt: " .. tostring(back))
+					assert_bytes_eq(back, pt, at .. ": plaintext")
+					assert_false(bad, at .. ": a tampered header is refused")
+				end
+			end
+		end
+	},
+	{
+		-- The test above compares against OpenSSL's own AAD only if the probe
+		-- says this binding has it; a probe stuck on "no" would compare the
+		-- hand-computed path with itself and send every device through it.
+		name = "crypto: GCM uses lua-openssl's AAD wherever it has one",
+		fn = function()
+			local ok, openssl = pcall(require, "openssl")
+			if not ok then
+				print("SKIP  GCM AAD probe (no lua-openssl)")
+				return
+			end
+			assert_eq(crypto._aad_supported(), not tostring(openssl.version()):match("^0%.8%."),
+				"probe answer for lua-openssl " .. tostring(openssl.version()))
+		end
+	},
+	{
+		-- H and its squarings are cached per key.
+		name = "crypto: GCM without the AAD flag follows a key change",
+		fn = function()
+			if not crypto.gcm_available() then
+				print("SKIP  GCM key change (no backend)")
+				return
+			end
+			local aad, pt = string.rep("\1", 40), string.rep("x", 5000)
+			for _, key in ipairs({crypto.DEFAULT_KEY, "000102030405060708090a0b0c0d0e0f", crypto.DEFAULT_KEY}) do
+				local _, tag = crypto.aes_gcm_encrypt(key, FIXED_IV, pt, aad)
+				crypto._no_aad_flag = true
+				local ok, _, stag = pcall(crypto.aes_gcm_encrypt, key, FIXED_IV, pt, aad)
+				crypto._no_aad_flag = nil
+				assert_true(ok, "encrypt under " .. key)
+				assert_bytes_eq(stag, tag, "tag under " .. key)
+			end
+		end
+	},
+	{
 		name = "crypto: GCM decrypt fails on tampered AAD or tag",
 		fn = function()
 			if not crypto.gcm_available() then
