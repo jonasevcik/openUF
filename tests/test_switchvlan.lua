@@ -74,6 +74,17 @@ local function new_mock_uci()
 		commits = commits}
 end
 
+local AR8337 = "switch0: mdio.0:1f(Atheros AR8337), ports: 7 (cpu @ 0), vlans: 4096\n"
+
+-- Run fn with `swconfig help` answering `help`.
+local function with_switch(help, fn)
+	local orig = switchvlan._popen
+	switchvlan._popen = function() return help end
+	local ok, err = pcall(fn)
+	switchvlan._popen = orig
+	if not ok then error(err, 0) end
+end
+
 -- A board with a real swconfig switch and a stock VLAN 1 section.
 local function swconfig_board()
 	local u = new_mock_uci()
@@ -346,6 +357,175 @@ return {
 					assert_eq(joined(u, "openuf_brdev10"), "wan.10,lan3", "still assigned")
 					assert_eq(#cmds, n, "nothing run")
 				end)
+			end)
+		end
+	},
+	{
+		-- The captured push for "Native VLAN = 20" also carries VLAN 1 tagged
+		-- on the port. A second switch_vlan section for VLAN 1 would win over
+		-- the stock one and take the uplink out of it.
+		name = "switchvlan: a moved port is edited into the stock VLAN, and its new VLAN reaches the uplink",
+		fn = function()
+			with_switch(AR8337, function()
+			local cfg = {net = {lan_vlanid = 1, ports = {{idx = 1, swport = "lan1"}, {idx = 2, swport = "lan2"}}},
+				vlan = CFG.vlan}
+			with_capture(function(cmds)
+				local u = swconfig_board()
+				switchvlan._uci = u.mock
+				u.cursor:set("network", "stock_vlan1", "ports", "0 2 3 4")   -- uplink in socket 2
+				local st = {}
+				local sw = {enabled = true, vlans = {}, ports = {[2] = {vlans = {[1] = "tagged", [20] = "untagged"}}}}
+				assert_true(switchvlan.apply(sw, cfg, st, {}, 3), "applied")
+				-- idx 2 = lan2 = physical 2; the uplink is physical 3
+				assert_eq(u.db.network.stock_vlan1.ports, "0 2t 3 4", "tagged in VLAN 1")
+				assert_nil(u.db.network.openuf_swvlan1, "no second section for VLAN 1")
+				assert_eq(u.db.network.openuf_swvlan20.ports, "0t 2 3t", "new VLAN reaches the uplink")
+				assert_false(switchvlan.apply(sw, cfg, st, {}, 3), "a repeat changes nothing")
+				-- moved home again
+				assert_true(switchvlan.apply({enabled = true, vlans = {}, ports = {}}, cfg, st, {}, 3))
+				assert_eq(u.db.network.stock_vlan1.ports, "0 3 4 2", "untagged again")
+				assert_nil(u.db.network.openuf_swvlan20)
+				assert_nil(next(st.swvlan_added), "nothing of openUF's left in it")
+				assert_nil(next(st.swvlan_stripped))
+			end)
+			end)
+		end
+	},
+	{
+		name = "switchvlan: a switch with one tag flag per port gets the Native VLAN only",
+		fn = function()
+			with_capture(function()
+				local u = swconfig_board()
+				switchvlan._uci = u.mock
+				local orig = switchvlan._popen
+				switchvlan._popen = function()
+					return "switch0: mdio.0:1f(Atheros AR8229), ports: 5 (cpu @ 0), vlans: 128\n"
+				end
+				local ok, err = pcall(silently, function()
+					switchvlan.apply({enabled = true, vlans = {}, ports = {
+						[2] = {vlans = {[1] = "tagged", [20] = "untagged", [30] = "tagged"}}}}, CFG, {})
+				end)
+				switchvlan._popen = orig
+				assert_true(ok, tostring(err))
+				assert_eq(u.db.network.stock_vlan1.ports, "0t 2 3 4", "gone, not tagged")
+				assert_eq(u.db.network.openuf_swvlan20.ports, "0t 1")
+				assert_nil(u.db.network.openuf_swvlan30, "nothing tagged to program")
+			end)
+		end
+	},
+	{
+		name = "switchvlan: a port keeps its untagged home unless it gets another",
+		fn = function()
+			with_capture(function()
+				local u = swconfig_board()
+				switchvlan._uci = u.mock
+				switchvlan.apply({enabled = true, vlans = {},
+					ports = {[2] = {vlans = {[1] = "tagged"}}}}, CFG, {})
+				assert_eq(u.db.network.stock_vlan1.ports, "0t 1 2 3 4", "still untagged in VLAN 1")
+			end)
+		end
+	},
+	{
+		name = "switchvlan: a VLAN the board already defines is extended, not defined twice",
+		fn = function()
+			with_capture(function()
+				local u = swconfig_board()
+				switchvlan._uci = u.mock
+				u.cursor:set("network", "stock_vlan2", "switch_vlan")
+				u.cursor:set("network", "stock_vlan2", "vlan", "2")
+				u.cursor:set("network", "stock_vlan2", "ports", "3 4")
+				local st = {}
+				switchvlan.apply({enabled = false, vlans = {}, ports = {}}, CFG, st, {2}, 5)
+				assert_eq(u.db.network.stock_vlan2.ports, "3 4 0t 5t", "CPU and uplink added")
+				assert_nil(u.db.network.openuf_swvlan2)
+				switchvlan.apply({enabled = false, vlans = {}, ports = {}}, CFG, st, {20}, 5)
+				assert_eq(u.db.network.stock_vlan2.ports, "3 4", "taken out again with the SSID")
+			end)
+		end
+	},
+	{
+		-- The C5's stock VLAN 2 is the WAN socket and the WAN's CPU port.
+		name = "switchvlan: the board's WAN VLAN is neither joined nor taken a port for",
+		fn = function()
+			with_switch(AR8337, function() with_capture(function()
+				local u = swconfig_board()
+				switchvlan._uci = u.mock
+				u.cursor:set("network", "stock_vlan2", "switch_vlan")
+				u.cursor:set("network", "stock_vlan2", "vlan", "2")
+				u.cursor:set("network", "stock_vlan2", "ports", "5 6")
+				silently(function()
+					switchvlan.apply({enabled = true, vlans = {},
+						ports = {[2] = {vlans = {[2] = "untagged"}}}}, CFG, {}, {2}, 4)
+				end)
+				assert_eq(u.db.network.stock_vlan2.ports, "5 6", "untouched")
+				assert_nil(u.db.network.openuf_swvlan2)
+				assert_eq(u.db.network.stock_vlan1.ports, "0t 1 2 3 4", "the port stays where it is")
+			end) end)
+		end
+	},
+	{
+		-- cpu_wan absent from the modelmap: the WAN socket alone marks it
+		name = "switchvlan: a VLAN holding the WAN socket is the WAN's",
+		fn = function()
+			local cfg = {net = CFG.net, vlan = {cpu_lan = 0, ports = CFG.vlan.ports}}
+			with_capture(function()
+				local u = swconfig_board()
+				switchvlan._uci = u.mock
+				u.cursor:set("network", "stock_vlan2", "switch_vlan")
+				u.cursor:set("network", "stock_vlan2", "vlan", "2")
+				u.cursor:set("network", "stock_vlan2", "ports", "0t 5")
+				silently(function()
+					switchvlan.apply({enabled = false, vlans = {}, ports = {}}, cfg, {}, {2}, 4)
+				end)
+				assert_eq(u.db.network.stock_vlan2.ports, "0t 5")
+			end)
+		end
+	},
+	{
+		name = "switchvlan: a Native VLAN past the switch's table leaves the port where it is",
+		fn = function()
+			with_switch("switch0: mdio.0:1f(Atheros AR8229), ports: 5 (cpu @ 0), vlans: 16\n", function()
+				with_capture(function()
+					local u = swconfig_board()
+					switchvlan._uci = u.mock
+					silently(function()
+						switchvlan.apply({enabled = true, vlans = {},
+							ports = {[2] = {vlans = {[20] = "untagged"}}}}, CFG, {})
+					end)
+					assert_eq(u.db.network.stock_vlan1.ports, "0t 1 2 3 4")
+					assert_nil(u.db.network.openuf_swvlan20)
+				end)
+			end)
+		end
+	},
+	{
+		name = "switchvlan: an unreadable switch gets no tagged ports",
+		fn = function()
+			with_switch("", function() with_capture(function()
+				local u = swconfig_board()
+				switchvlan._uci = u.mock
+				silently(function()
+					switchvlan.apply({enabled = true, vlans = {},
+						ports = {[2] = {vlans = {[30] = "tagged"}}}}, CFG, {})
+				end)
+				assert_nil(u.db.network.openuf_swvlan30)
+			end) end)
+		end
+	},
+	{
+		name = "switchvlan: with the uplink socket unknown nothing in the switch changes",
+		fn = function()
+			local cfg = {net = {lan_vlanid = 1, ports = {{idx = 2, swport = "lan1"}}}, vlan = CFG.vlan}
+			with_capture(function(cmds)
+				local u = swconfig_board()
+				switchvlan._uci = u.mock
+				local st = {}
+				switchvlan.apply(override(), cfg, st, {}, 4)
+				local n = #cmds
+				silently(function() assert_false(switchvlan.apply(override(), cfg, st, {})) end)
+				assert_eq(u.db.network.openuf_swvlan20.ports, "0t 1 4t", "kept")
+				assert_eq(u.db.network.stock_vlan1.ports, "0t 2 3 4", "kept")
+				assert_eq(#cmds, n)
 			end)
 		end
 	},

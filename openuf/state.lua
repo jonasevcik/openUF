@@ -110,6 +110,7 @@ M.FIELDS = {
 	-- What openUF has taken out of each stock switch_vlan section (vid ->
 	-- port tokens): a port re-enabled or moved home is put back from here.
 	swvlan_stripped           = "table",
+	swvlan_added              = "table",   -- and what it has put in
 	-- The DSA counterpart: br-lan's port list exactly as the board shipped
 	-- it, before per-port VLAN moved any socket out of it. Same job, and the
 	-- same "only record of what to put back".

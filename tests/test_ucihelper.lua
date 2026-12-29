@@ -599,6 +599,26 @@ return {
 		end
 	},
 	{
+		name = "ucihelper: keep_wired spares the bridges that hold a socket, and only those",
+		fn = function()
+			with_ucihelper(function(db)
+				local c = ucihelper._uci.cursor()
+				c:set("network", "br_lan", "device")
+				c:set("network", "br_lan", "name", "br-lan")
+				c:set("network", "br_lan", "type", "bridge")
+				ucihelper.ensure_vlan_network("wan", 10)
+				ucihelper.ensure_vlan_network("wan", 20)
+				c:set("network", "openuf_brdev20", "ports", {"wan.20", "lan2"})
+				local push = {radio_table = {}, vap_table = {}, network_table = {}}
+				ucihelper.apply_config(push, {net = {lan_cpueth = "wan"}}, {keep_wired = true})
+				assert_true(db.network.openuf_brdev20 ~= nil, "a socket is in it")
+				assert_nil(db.network.openuf_brdev10, "uplink only")
+				ucihelper.apply_config(push, {net = {lan_cpueth = "wan"}})
+				assert_nil(db.network.openuf_brdev20, "without it, pruned")
+			end)
+		end
+	},
+	{
 		name = "ucihelper: ensure_vlan_network uses pre-21.02 bridge syntax when that is what the box speaks",
 		fn = function()
 			-- No `config device` section and no interface carrying `device`

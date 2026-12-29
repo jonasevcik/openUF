@@ -498,6 +498,7 @@ it `0644`; re-running `install.sh install` removes the world bits at once.
 | `sta_rates` | Each client's own WiFi Speed Limit from `rate-update` (`up`/`down` in kbps, `-1` = no limit that way), for clients associated to this AP only. A client's entry goes when it leaves or reconnects, as the firmware's per-station class does; the controller sends it again on every connect |
 | `swvlan_backup` | Original `ports` strings of the stock `switch_vlan` sections, snapshotted before per-port VLAN assignment first modifies them; used to restore them (see § 6) |
 | `swvlan_stripped` | The port tokens openUF has taken out of each stock `switch_vlan` section, so a port re-enabled or moved back returns without overwriting other edits to that section |
+| `swvlan_added` | The tokens openUF has put into those sections, so it can take exactly them out again |
 | `ip_mode`, `static_ip`, `static_netmask`, `static_gateway`, `static_dns` | The last "IP Settings" push the device applied. A push it could not apply (libuci refused the commit, the kernel refused the address, or the model map names no `lan_cpueth`) is logged and not recorded, so the record always matches what runs. `ip_mode` is `"static"` or `"dhcp"`; the `static_*` fields are set only in static mode and cleared on a revert to DHCP. `static_dns` is an array in the controller's primary/secondary order. A static push writes `proto=static`, `ipaddr`, `netmask`, `gateway` and `dns` on the UCI `network.lan` interface and runs `/etc/init.d/network reload`, so netifd stops its own DHCP client and owns the address, route and resolver; a revert to DHCP sets `proto=dhcp`, removes those options and reloads. A push that already matches UCI writes nothing. If the board has no UCI binding or no `lan` interface (or `lan` is neither `dhcp` nor `static`), openUF falls back to live `ip addr`/`ip route` and a `resolv.conf` write on `lan_cpueth`'s bridge (the port itself when it has none), and a reboot discards that. In static mode the record is re-applied on every start (a read-and-compare on the UCI path), because the controller does not re-push it (a matching `cfgversion` gets a `noop` back, carrying no `system_cfg` at all) — the same reason `blocked_stas` and `led_enabled` are reconciled at startup. On DHCP, DNS is left to the lease |
 
 To reset to factory defaults:
@@ -882,10 +883,15 @@ down again — only `openuf_`-prefixed sections are ever removed.
 device-level box is ticked the per-port VLAN controls stay greyed out and nothing reaches
 the wire.
 
-openUF applies it only on **swconfig** boards (ath79-era). It writes one
-`config switch_vlan` section per VLAN, named `openuf_swvlan<id>`, translating the
-controller's `untagged`/`tagged`/`exclude` per-port modes into swconfig's port syntax
-(`1`, `1t`, omitted) with the CPU port always tagged in.
+On **swconfig** boards (ath79-era) a VLAN the board already defines (VLAN 1 at least) is
+edited in place; any other gets its own `openuf_swvlan<id>` section holding the sockets, the
+CPU port and the uplink socket, both tagged. The controller's `untagged`/`tagged`/`exclude`
+modes become swconfig's `1`, `1t` and omitted. While the uplink socket cannot be identified,
+nothing is changed until the next config push.
+
+**Only AR8327/AR8337 switches get tagged ports.** The others have one tag flag per socket, so
+a socket tagged in one VLAN would be tagged in its native VLAN too and the host behind it
+would go deaf; there openUF applies the Native VLAN only and logs it.
 
 **On a DSA board it works differently, and deliberately not via `config bridge-vlan`.**
 The socket assigned to VLAN 10 is moved out of `br-lan` and into `br-openuf10` — the

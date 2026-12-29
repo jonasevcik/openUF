@@ -212,19 +212,27 @@ function M.trunk_ports(cfg, vlan_id, uplink_phys)
 	return ("%dt %dt"):format(tonumber(cpu), tonumber(uplink_phys))
 end
 
--- How many VLAN table entries this switch has, or nil when unknown.
--- `swconfig dev <sw> help` opens with e.g.
+-- What `swconfig dev <sw> help` says about the switch, read once per push.
+-- It opens with e.g.
 --   switch0: mdio.0:1f(Atheros AR8229), ports: 5 (cpu @ 0), vlans: 16
--- and that number is a hard limit on the VLAN ID openUF can program, because
--- netifd on these builds has NO `vid` option -- `strings /sbin/netifd` lists
--- `vlan` and `ports` and nothing else -- so the section's `vlan` value is
--- used as BOTH the table slot and the VLAN ID. Asking for VLAN 20 on a
--- 16-entry table therefore cannot work: netifd skips the section without a
--- word, which is exactly how it presented on the second validation AP.
-function M.vlan_table_size(cursor, device)
-	local out = M._popen(("swconfig dev %s help"):format(device or "switch0"))
-	local n = tostring(out or ""):match("vlans:%s*(%d+)")
-	return n and tonumber(n) or nil
+--
+-- cap: the VLAN table size, nil when unknown. A hard limit on the VLAN id,
+-- because netifd on these builds has no `vid` option (`strings /sbin/netifd`
+-- lists `vlan` and `ports` only): the section's `vlan` is both the table slot
+-- and the VLAN id, and netifd skips a section past the end without a word.
+--
+-- port_tags: the switch may have one "egress tagged" flag per port rather than
+-- per (port, VLAN), as the ar8216/8229/8236 family and mt7530 do (see
+-- M.trunk_ports). Tagging a socket into one VLAN there tags it in its untagged
+-- VLAN too and the host plugged into it stops receiving. Only AR8327/AR8337
+-- are known to keep the two apart, so anything else -- an unreadable `help`
+-- included -- counts as not.
+function M.switch_info(device)
+	local out = tostring(M._popen(("swconfig dev %s help"):format(device or "switch0")) or "")
+	return {
+		cap       = tonumber(out:match("vlans:%s*(%d+)")),
+		port_tags = not (out:find("AR8327", 1, true) or out:find("AR8337", 1, true)),
+	}
 end
 
 -- Switch on the driver's per-port MIB polling, once, at startup.
@@ -306,127 +314,129 @@ function M.apply(sw, cfg, st, wireless_vlans, uplink_phys, uplink_ifname)
 		return false
 	end
 
-	-- Invert the per-port matrix into per-VLAN membership.
-	local members_by_vlan = {}
-	-- Switch ports the controller has turned off. `unsure`: the uplink socket
-	-- is unknown, so which ones those are cannot be said.
-	local off, unsure = {}, false
-	for port_idx, p in pairs((sw and (sw.enabled or sw.disabled) and sw.ports) or {}) do
-		local phys, why = M.physical_port(cfg, port_idx, uplink_phys)
-		if p.disabled then
-			if phys then off[phys] = true
-			else
-				unsure = unsure or why == "uplink port unknown"
-				io.stderr:write(("switchvlan: cannot disable port_idx %d (%s)\n")
-					:format(port_idx, why or "unmappable"))
-			end
-		elseif not sw.enabled then
-			-- gates off: any VLAN lines are not in force
-		elseif not phys then
-			io.stderr:write(("switchvlan: skipping port_idx %d (%s)\n")
-				:format(port_idx, why or "unmappable"))
-		else
-			for vlan_id, mode in pairs(p.vlans) do
-				members_by_vlan[vlan_id] = members_by_vlan[vlan_id] or {}
-				members_by_vlan[vlan_id][port_idx] = mode
-			end
-		end
+	-- On a board that detects its uplink, nothing here can be decided without
+	-- knowing it: not which socket to leave alone, nor what carries a VLAN to
+	-- the gateway. A transient empty ARP cache is enough, so change nothing.
+	if not uplink_phys and not has_static_uplink(cfg.net) then
+		io.stderr:write("switchvlan: uplink socket unknown -- switch VLANs left as they are\n")
+		return false
 	end
-	-- Refuse to strand management: the CPU port must keep the management VLAN.
+
 	local mgmt_vlan = (cfg.net and cfg.net.lan_vlanid) or 1
-	local mgmt = members_by_vlan[mgmt_vlan]
-	if mgmt then
-		local survives = false
-		for _, mode in pairs(mgmt) do
-			if mode ~= "exclude" then survives = true end
-		end
-		-- The CPU port is always tagged into every VLAN we write, so the
-		-- management VLAN itself survives; this guards the case where the
-		-- controller excludes every port from it, leaving a VLAN with no
-		-- downstream member at all.
-		if not survives then
-			members_by_vlan[mgmt_vlan] = nil
-		end
-	end
+	local cpu = tostring(cfg.vlan.cpu_lan)
+	local uplink = uplink_phys and tostring(uplink_phys) ~= cpu and tostring(uplink_phys) or nil
 
-	-- The sections this push wants to exist. Keyed on the rendered result,
-	-- not on members_by_vlan: a VLAN that shrank to exclusions-only renders
-	-- to nil and must lose its section just like a VLAN that left the wire.
-	local desired = {}
-	for vlan_id, members in pairs(members_by_vlan) do
-		desired[vlan_id] = M.build_ports(cfg, vlan_id, members, uplink_phys)
-	end
+	local info = M.switch_info(cfg.vlan.device)
 
-	-- Tagged SSIDs' VLANs. A per-port assignment for the same VID wins: it
-	-- names specific sockets and may mark one untagged, which a blanket trunk
-	-- would override. The trunk only fills in VIDs nothing else defines, so
-	-- the two features compose instead of fighting over a section.
-	--
-	-- `held` are VIDs whose trunk we cannot render right now because the
-	-- uplink socket is unknown -- a transient empty ARP cache is enough. That
-	-- is not the same as "this VLAN is gone": letting it fall through to the
-	-- reconcile below would delete a working trunk and reload the network on
-	-- one inform, then put it back on the next, bouncing the IoT WLAN in a
-	-- loop. Leave whatever is already there alone instead.
-	local held = {}
-	for _, vlan_id in ipairs(wireless_vlans or {}) do
-		local vid = tonumber(vlan_id)
-		if vid and not desired[vid] then
-			local ports, why = M.trunk_ports(cfg, vid, uplink_phys)
-			if ports then
-				desired[vid] = ports
-			elseif why == "uplink unknown" then
-				held[vid] = true
-				io.stderr:write(("switchvlan: VLAN %d needs a trunk but the uplink "
-					.. "socket is unknown -- leaving the existing section as it is "
-					.. "(tagging every socket instead would make wired clients on "
-					.. "this board's LAN ports egress-tagged and deaf)\n"):format(vid))
+	-- The VLANs the board's own config defines, and among them the ones that
+	-- reach its WAN side: a second switch_vlan section with the same number
+	-- would replace a stock one, and adding to the WAN's would join the WAN
+	-- socket and netdev to a UniFi network.
+	local stock, wan = {}, {}
+	local wan_cpu = cfg.vlan.cpu_wan and cfg.vlan.cpu_wan ~= cfg.vlan.cpu_lan
+		and tostring(cfg.vlan.cpu_wan)
+	local wan_port = cfg.vlan.ports.wan and cfg.vlan.ports.wan ~= uplink_phys
+		and tostring(cfg.vlan.ports.wan)
+	cursor:foreach("network", "switch_vlan", function(s)
+		local vid = tonumber(s.vlan)
+		if not vid or not s.ports or (s[".name"] or ""):match("^" .. OPENUF_VLAN_PREFIX) then
+			return
+		end
+		stock[vid] = true
+		for num in tostring(s.ports):gmatch("%d+") do
+			if vid ~= mgmt_vlan and (num == wan_cpu or num == wan_port) then wan[vid] = true end
+		end
+	end)
+
+	-- Whether openUF can give this VLAN members. An assignment to one it
+	-- cannot is ignored whole, so that the port is not taken out of the VLAN
+	-- it is in now.
+	local told = {}
+	local function writable(vid)
+		local why
+		if wan[vid] then
+			why = "is on the board's WAN side"
+		elseif not stock[vid] then
+			if vid == mgmt_vlan then
+				why = "is the management VLAN and the board has no section for it"
+			elseif info.cap and vid >= info.cap then
+				why = ("exceeds this switch's %d-entry VLAN table (netifd has no `vid` "
+					.. "option; a tagged SSID on it may still pass, else use an id "
+					.. "below %d)"):format(info.cap, info.cap)
 			end
 		end
+		if why and not told[vid] then
+			told[vid] = true
+			io.stderr:write(("switchvlan: VLAN %d %s -- left as it is\n"):format(vid, why))
+		end
+		return why == nil
 	end
 
-	-- Stock-section strips: moving a port onto an openuf VLAN means it must
-	-- LEAVE the stock VLAN's port list too -- swconfig allows one untagged
-	-- VLAN per port, and a port left untagged in stock VLAN 1 while also
-	-- untagged in openuf_swvlan20 is an invalid config the ASIC cannot
-	-- honor. (This forward mutation is what st.swvlan_backup/restore() were
-	-- always documented for; until now it was never actually performed, so
-	-- the restore machinery was dead code and port moves could not work.)
-	--
-	-- Rules, per managed physical port P and stock VLAN section V:
-	--   * exclude(P, V) on the wire  -> drop P's tokens from V, but drop an
-	--     UNTAGGED membership only when P gains an untagged home elsewhere
-	--     in this push (never strand a port with no untagged VLAN at all);
-	--     a tagged membership is always safe to drop.
-	--   * P untagged in some pushed VLAN W -> drop P's untagged token from
-	--     every OTHER stock section (the one-untagged-VLAN rule).
-	--   * CPU ports are never touched; the uplink cannot appear (its
-	--     port_idx is unmappable by design).
-	--   * The management VLAN is never stripped of its last downstream
-	--     port (same survival principle as the members_by_vlan guard).
-	local untagged_home = {}  -- phys -> vlan_id it becomes untagged in
-	local excluded      = {}  -- vlan_id -> { [phys] = true }
-	for port_idx, p in pairs((sw and sw.enabled and sw.ports) or {}) do
-		local phys = M.physical_port(cfg, port_idx)
-		if phys then
-			for vlan_id, mode in pairs(p.vlans) do
-				if mode == "untagged" and desired[vlan_id] then
-					untagged_home[phys] = vlan_id
-				elseif mode == "exclude" then
-					excluded[vlan_id] = excluded[vlan_id] or {}
-					excluded[vlan_id][phys] = true
+	-- The push, by physical switch port.
+	local members_by_vlan = {}  -- vid -> {[port_idx] = "untagged"|"tagged"}
+	local untagged_home = {}    -- phys -> the VLAN it is untagged in
+	local excluded = {}         -- vid -> {[phys] = true}
+	local off = {}              -- phys the controller has turned off
+	local native_only = false
+	for port_idx, p in pairs((sw and (sw.enabled or sw.disabled) and sw.ports) or {}) do
+		-- With the gates off, VLAN lines are not in force.
+		if p.disabled or sw.enabled then
+			local phys, why = M.physical_port(cfg, port_idx, uplink_phys)
+			if not phys then
+				io.stderr:write(("switchvlan: skipping port_idx %d (%s)\n")
+					:format(port_idx, why or "unmappable"))
+			elseif p.disabled then
+				off[phys] = true
+			else
+				for vid, mode in pairs(p.vlans) do
+					if not writable(vid) then
+						-- ignored
+					elseif mode == "exclude" then
+						excluded[vid] = excluded[vid] or {}
+						excluded[vid][phys] = true
+					elseif mode == "tagged" and info.port_tags then
+						native_only = true
+					else
+						members_by_vlan[vid] = members_by_vlan[vid] or {}
+						members_by_vlan[vid][port_idx] = mode
+						if mode == "untagged" then untagged_home[phys] = vid end
+					end
 				end
 			end
 		end
 	end
+	if native_only then
+		io.stderr:write("switchvlan: this switch may tag a port in all its VLANs or "
+			.. "none -- Native VLAN only\n")
+	end
 
-	local cpu_ports = {[tostring(cfg.vlan.cpu_lan)] = true}
-	if cfg.vlan.cpu_wan then cpu_ports[tostring(cfg.vlan.cpu_wan)] = true end
+	local wireless = {}
+	for _, vid in ipairs(wireless_vlans or {}) do
+		local n = tonumber(vid)
+		if n and writable(n) then wireless[n] = true end
+	end
 
-	local stock_edits = {}  -- section name -> new ports string
-	-- st.swvlan_stripped: vid -> the tokens openUF has taken out of that stock
-	-- section, so they can go back without overwriting anything else in it.
-	local stripped = {}
+	-- A VLAN the board's own config already defines is edited in place: a
+	-- second switch_vlan section with the same number would replace its port
+	-- list, uplink included. The rules per section:
+	--   * a disabled port goes;
+	--   * a member the push names is added, or retagged -- but an untagged
+	--     membership is only given up for a tagged one when the port gains an
+	--     untagged home elsewhere (swconfig allows one per port);
+	--   * an excluded port goes, under the same condition if untagged;
+	--   * a port untagged in another VLAN loses its untagged membership here;
+	--   * outside the management VLAN, the CPU port and the uplink are added
+	--     when a port or SSID needs this VLAN to reach the gateway.
+	-- CPU and uplink tokens the board has are never touched.
+	--
+	-- st.swvlan_stripped / st.swvlan_added: vid -> the tokens openUF took out
+	-- of that section and put into it, so it can be rebuilt as the board had
+	-- it without overwriting anything else.
+	local fixed = {[cpu] = true}
+	if cfg.vlan.cpu_wan then fixed[tostring(cfg.vlan.cpu_wan)] = true end
+	if uplink then fixed[uplink] = true end
+
+	local stock_edits, stripped, added = {}, {}, {}
 	cursor:foreach("network", "switch_vlan", function(s)
 		local name = s[".name"]
 		if not name or name:match("^" .. OPENUF_VLAN_PREFIX) then return end
@@ -436,52 +446,104 @@ function M.apply(sw, cfg, st, wireless_vlans, uplink_phys, uplink_ifname)
 		-- A ledger from an older openUF has only the backup: what it has
 		-- and the section lacks is what was taken.
 		local gone = (st.swvlan_stripped or st.swvlan_backup or {})[key]
-		stripped[key] = gone
-		local current, base, have, removed = {}, {}, {}, {}
+		local put = (st.swvlan_added or {})[key]
+		stripped[key], added[key] = gone, put
+
+		local ours = {}
+		for tok in (put or ""):gmatch("%S+") do ours[tok] = true end
+		local current, base, have = {}, {}, {}
 		for tok in tostring(s.ports):gmatch("%S+") do
-			current[#current + 1], base[#base + 1] = tok, tok
-			have[tok:match("^%d+") or tok] = true
+			current[#current + 1] = tok
+			if not ours[tok] then
+				base[#base + 1] = tok
+				have[tok:match("^%d+") or tok] = true
+			end
 		end
 		for tok in (gone or ""):gmatch("%S+") do
 			if not have[tok:match("^%d+") or tok] then base[#base + 1] = tok end
 		end
-		local out, non_cpu_left = {}, false
-		for _, tok in ipairs(base) do
-			local num, tag = tok:match("^(%d+)(t?)$")
-			local keep = true
-			if num and not cpu_ports[num] then
-				local phys = tonumber(num)
-				local home = untagged_home[phys]
-				if off[phys] then
-					keep = false
-				elseif excluded[vid] and excluded[vid][phys] then
-					if tag == "t" or (home and home ~= vid) then
-						keep = false
-					end
-				elseif tag == "" and home and home ~= vid then
-					keep = false
-				end
-			end
-			if keep then
-				out[#out + 1] = tok
-				if num and not cpu_ports[num] then non_cpu_left = true end
-			else
-				removed[#removed + 1] = tok
+
+		local members, order, idxs = {}, {}, {}
+		for idx in pairs(members_by_vlan[vid] or {}) do idxs[#idxs + 1] = idx end
+		table.sort(idxs)
+		for _, idx in ipairs(idxs) do
+			local num = tostring((M.physical_port(cfg, idx, uplink_phys)))
+			members[num] = members_by_vlan[vid][idx] == "tagged" and "t" or ""
+			order[#order + 1] = num
+		end
+
+		local out, seen, non_cpu_left = {}, {}, false
+		local function keep(tok, num)
+			out[#out + 1], seen[num or tok] = tok, true
+			if num and not (num == cpu or num == tostring(cfg.vlan.cpu_wan)) then
+				non_cpu_left = true
 			end
 		end
-		if #removed > 0 and vid == mgmt_vlan and not non_cpu_left then
+		for _, tok in ipairs(base) do
+			local num, tag = tok:match("^(%d+)(t?)$")
+			if not num or fixed[num] then
+				keep(tok, num)
+			elseif not off[tonumber(num)] then
+				local home = untagged_home[tonumber(num)]
+				local moved = home and home ~= vid
+				if members[num] then
+					local want = members[num]
+					keep(num .. ((want == "t" and tag == "" and not moved) and "" or want), num)
+				elseif not ((excluded[vid] and excluded[vid][tonumber(num)]
+						and (tag == "t" or moved)) or (tag == "" and moved)) then
+					keep(tok, num)
+				end
+			end
+		end
+		for _, num in ipairs(order) do
+			if not seen[num] then keep(num .. members[num], num) end
+		end
+		if vid ~= mgmt_vlan and (#order > 0 or (wireless[vid] and uplink)) then
+			if not seen[cpu] then keep(cpu .. "t", cpu) end
+			if uplink and not seen[uplink] then keep(uplink .. "t", uplink) end
+		end
+
+		local function minus(list, other)
+			local has, rest = {}, {}
+			for _, tok in ipairs(other) do has[tok] = true end
+			for _, tok in ipairs(list) do if not has[tok] then rest[#rest + 1] = tok end end
+			return #rest > 0 and table.concat(rest, " ") or nil
+		end
+		local taken = minus(base, out)
+		if taken and vid == mgmt_vlan and not non_cpu_left then
 			io.stderr:write(("switchvlan: not stripping %s (management "
 				.. "VLAN %d) -- it would lose its last downstream port\n")
 				:format(name, vid))
 			return
 		end
-		if unsure then return end
-		stripped[key] = #removed > 0 and table.concat(removed, " ") or nil
-		local want = table.concat(out, " ")
-		if want ~= table.concat(current, " ") then stock_edits[name] = want end
+		stripped[key], added[key] = taken, minus(out, base)
+		-- Order means nothing to swconfig: rewrite only when the set differs.
+		if minus(out, current) or minus(current, out) then
+			stock_edits[name] = table.concat(out, " ")
+		end
 	end)
-	-- Kept even when empty: absent means "see the backup".
-	st.swvlan_stripped = stripped
+	-- Kept even when empty: an absent ledger means "see the backup".
+	st.swvlan_stripped, st.swvlan_added = stripped, added
+
+	-- openUF's own sections: the VLANs the board does not define. Each needs
+	-- the uplink, or neither its sockets nor its SSIDs reach the gateway.
+	-- `held` are VIDs whose trunk cannot be rendered (no uplink socket to
+	-- name): whatever is already there stays.
+	local desired, held, vids = {}, {}, {}
+	for vid in pairs(members_by_vlan) do vids[vid] = true end
+	for vid in pairs(wireless) do vids[vid] = true end
+	for vid in pairs(vids) do
+		if vid ~= mgmt_vlan and not stock[vid] then
+			local ports = members_by_vlan[vid]
+				and M.build_ports(cfg, vid, members_by_vlan[vid], uplink_phys)
+			if ports then
+				desired[vid] = uplink and (ports .. " " .. uplink .. "t") or ports
+			elseif wireless[vid] then
+				desired[vid] = M.trunk_ports(cfg, vid, uplink_phys)
+				held[vid] = desired[vid] == nil or nil
+			end
+		end
+	end
 
 	-- Reconcile: drop every openuf_swvlan* section this push no longer
 	-- wants. Without this, removing a VLAN in the controller left its
@@ -529,21 +591,7 @@ function M.apply(sw, cfg, st, wireless_vlans, uplink_phys, uplink_ifname)
 
 		for vlan_id, ports in pairs(desired) do
 			local section = OPENUF_VLAN_PREFIX .. tostring(vlan_id)
-			local cap = M.vlan_table_size(cursor, cfg.vlan.device)
-			if cap and vlan_id >= cap then
-				-- Not necessarily fatal: whether it matters depends on the
-				-- ASIC. Confirmed live on both validated boards -- the
-				-- AR8327 drops tagged frames for a VID it has no entry for
-				-- (100% loss until the trunk existed), while the AR8229
-				-- forwards them and the tagged SSID works with no entry at
-				-- all. So this is reported as a fact, not a failure.
-				io.stderr:write(("switchvlan: VLAN %d exceeds this switch's %d-entry "
-					.. "VLAN table -- netifd has no `vid` option, so the id doubles "
-					.. "as the table slot; leaving this VLAN unprogrammed. If a "
-					.. "tagged SSID on it does not pass traffic, this switch filters "
-					.. "unknown VIDs and the VLAN id must be below %d\n")
-					:format(vlan_id, cap, cap))
-			elseif cursor:get("network", section, "ports") ~= ports then
+			if cursor:get("network", section, "ports") ~= ports then
 				cursor:set("network", section, "switch_vlan")
 				cursor:set("network", section, "device",
 					(cfg.vlan.device) or "switch0")
@@ -1368,7 +1416,7 @@ function M.restore(st, cfg)
 				removed = true
 			end
 		end)
-		st.swvlan_backup, st.swvlan_stripped = nil, nil
+		st.swvlan_backup, st.swvlan_stripped, st.swvlan_added = nil, nil, nil
 	end
 	if removed then
 		cursor:commit("network")

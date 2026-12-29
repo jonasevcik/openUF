@@ -1390,6 +1390,21 @@ function M.ensure_bridge_identity(cfg)
 	return true
 end
 
+-- The VLANs whose openUF bridge holds a wired socket (switchvlan.dsa_apply),
+-- as opposed to only the uplink's 802.1Q sub-device.
+function M.wired_vlans()
+	local out = {}
+	get_uci().cursor():foreach("network", "device", function(s)
+		local vid = s[".name"] and s[".name"]:match("^" .. OPENUF_PREFIX .. "brdev(%d+)$")
+		if not vid then return end
+		local ports = type(s.ports) == "table" and table.concat(s.ports, " ") or s.ports
+		for p in tostring(ports or ""):gmatch("%S+") do
+			if not p:find(".", 1, true) then out[tonumber(vid)] = true end
+		end
+	end)
+	return out
+end
+
 -- Delete the interface and bridge sections of every VLAN not in `wanted`
 -- (a set keyed by VLAN id). Only openUF's own sections are ever touched --
 -- same discipline as wlan_clear()'s openuf_ prefix rule.
@@ -2652,6 +2667,9 @@ function M.apply_config(resp, cfg, opts)
 	-- but it accumulates, keeps a sub-device on the trunk forever, and makes
 	-- the running config stop matching what the controller asked for.
 	-- switchvlan.lua already reconciles its own switch_vlan sections this way.
+	if opts and opts.keep_wired then
+		for vid in pairs(M.wired_vlans()) do wanted_vlans[vid] = true end
+	end
 	M.prune_vlan_networks(wanted_vlans)
 
 	-- Hand-configured (non-openuf_) SSIDs: disable or restore them per

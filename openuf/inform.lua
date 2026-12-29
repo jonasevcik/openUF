@@ -4885,6 +4885,11 @@ function M.handle_response(json_str, st, cfg)
 						cfg, {band_steering_active = steering_active,
 							roam_assist_active = roam_assist_active,
 							device_name = device_name, keep_vlans = port_vlans,
+							-- DSA with the uplink socket unknown: which sockets
+							-- belong where cannot be said, so their bridges stay.
+							keep_wired = sw and sw.enabled
+								and not (cfg and cfg.vlan and cfg.vlan.ports)
+								and not dsa_uplink_port(),
 							peer_ie = M._sysinfo.peer_ie_hex(st and st.mac)})
 					M._deny_reloaded()   -- apply_config ran `wifi reload`
 					pcall(M._das_sync)
