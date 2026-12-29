@@ -62,6 +62,11 @@ return {
 				"nft add chain bridge openuf block { type filter hook forward priority 0; }",
 				"nft add rule bridge openuf block ether saddr @blocked_macs drop",
 				"nft add rule bridge openuf block ether daddr @blocked_macs drop",
+				-- what the client sends to the AP itself; Wi-Fi only, so a
+				-- blocked wired host can never cut the AP off from its controller
+				"nft add chain bridge openuf block_in { type filter hook input priority 0; }",
+				'nft add rule bridge openuf block_in iifname "phy*" ether saddr @blocked_macs drop',
+				'nft add rule bridge openuf block_in iifname "wlan*" ether saddr @blocked_macs drop',
 			}, "\n"), "the old table goes in the same transaction that builds the new one")
 		end
 	},
@@ -95,6 +100,32 @@ return {
 			assert_contains(joined, "ether saddr @blocked_macs drop", "the other rule is installed")
 			assert_contains(joined, "blocked_macs { aa:bb:cc:dd:ee:01 }", "and the element")
 			assert_true(joined:find("daddr", 1, true) == nil, "only the rejected one is missing")
+		end
+	},
+	{
+		-- Stock images ship no nft_meta_bridge, so iifname is refused. That
+		-- must not push the whole table into the statement-by-statement
+		-- fallback, which leaves a gap a blocked client can use.
+		name = "firewall: without bridge meta only the input chain is lost, and it says so",
+		fn = function()
+			local exec, r = fake_nft(function(l) return l:find("iifname", 1, true) end)
+			local orig, orig_err = firewall._exec, io.stderr
+			local said = {}
+			firewall._exec = exec
+			io.stderr = {write = function(_, s) said[#said + 1] = s end}
+			local ok, err = pcall(firewall.reconcile, {"aa:bb:cc:dd:ee:01"})
+			firewall._exec, io.stderr = orig, orig_err
+			assert_true(ok, tostring(err))
+			assert_eq(r.runs, 2, "no per-statement fallback")
+			assert_contains(table.concat(r.cmds, "\n"), "daddr @blocked_macs drop", "forward rules stand")
+			assert_contains(table.concat(said), "kmod-nft-bridge", "names the missing module")
+
+			said = {}
+			io.stderr = {write = function(_, s) said[#said + 1] = s end}
+			firewall._exec = exec
+			pcall(firewall.reconcile, {})
+			firewall._exec, io.stderr = orig, orig_err
+			assert_eq(#said, 0, "nothing blocked, nothing to warn about")
 		end
 	},
 	{

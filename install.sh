@@ -434,8 +434,8 @@ case "$ACTION" in
 		# nftables. Missing on a stock filogic AND ath79 image alike. Without
 		# it the table, chain and allow-list set all build fine and only the
 		# drop rule is rejected, so the control reports success everywhere and
-		# blocks nothing. firewall.lua's block-sta uses `ether saddr` only,
-		# needs no module, and is unaffected -- which is what hid this.
+		# blocks nothing. firewall.lua's forward drop uses `ether saddr`
+		# and needs no module -- which is what hid this.
 		try_optional kmod-nft-bridge "Multicast/Broadcast Blocker (bridge meta)"
 		# shaper.lua shells out to `tc` for the WiFi Speed Limit, and nothing
 		# installed it -- busybox has no tc. tc-tiny is enough (htb + fq_codel).

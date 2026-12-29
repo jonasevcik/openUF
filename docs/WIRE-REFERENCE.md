@@ -231,7 +231,8 @@ authentication and association and disassociates a station already connected.
   runtime (usteer and DAWN ban through ubus).
 - **nft stays as the backstop.** hostapd checks its accept list before its deny list, so a
   MAC filter in allow mode that lists a blocked MAC still admits it; the nft drop keeps it
-  off the network.
+  off the network, and on Wi-Fi netdevs off the AP itself too (needs `nft_meta_bridge`; a blocked
+  wired MAC is left alone there, as it may be the controller's).
 - `hostapd_cli` exits 0 when hostapd answers `FAIL` and 255 when the BSS has no control
   socket. Both count as "unknown": no command is sent and the next tick retries.
 

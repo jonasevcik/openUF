@@ -16,10 +16,9 @@
 	M.reconcile, called both on the block/unblock cmd and at inform.lua
 	startup with the persisted list from state.json).
 
-	A single dynamic nft set (`blocked_macs`) holds every blocked MAC, with
-	two static rules matching against it (source and destination) -- adding/
-	removing a MAC is then a single `nft add|delete element` against the set,
-	never touching the rules themselves. M.reconcile rebuilds the whole table
+	A single nft set (`blocked_macs`) holds every blocked MAC, matched by
+	static rules: source and destination on the forward hook, and source from
+	a Wi-Fi netdev on the input hook. M.reconcile rebuilds the whole table
 	from scratch (delete + recreate, in one nft transaction: util.nft_apply)
 	rather than diffing -- simpler and self-healing if the table was ever
 	left in an unexpected state, and a blocked client never slips through
@@ -58,7 +57,23 @@ function M.reconcile(blocked_macs)
 	stmts[#stmts + 1] = "add chain " .. T .. " block { type filter hook forward priority 0; }"
 	stmts[#stmts + 1] = "add rule " .. T .. " block ether saddr @blocked_macs drop"
 	stmts[#stmts + 1] = "add rule " .. T .. " block ether daddr @blocked_macs drop"
-	util.nft_apply(T, stmts, M._exec)
+	-- forward does not see frames for the AP itself (LuCI, SSH, DNS on
+	-- br-lan). Wi-Fi netdevs only, as the firmware blocks only stations: a
+	-- blocked wired MAC may be the controller's or the gateway's.
+	local input = {"add chain " .. T .. " block_in { type filter hook input priority 0; }"}
+	for _, dev in ipairs({"phy*", "wlan*"}) do
+		input[#input + 1] = "add rule " .. T .. " block_in iifname \"" .. dev
+			.. "\" ether saddr @blocked_macs drop"
+	end
+	-- One transaction for both. iifname needs nft_meta_bridge, so a refusal
+	-- rebuilds without the input chain rather than rule by rule.
+	local all = "add table " .. T .. "\ndelete table " .. T .. "\nadd table " .. T .. "\n"
+		.. table.concat(stmts, "\n") .. "\n" .. table.concat(input, "\n") .. "\n"
+	if not util.nft_run(all, M._exec, true)
+			and util.nft_apply(T, stmts, M._exec) and next(blocked_macs or {}) then
+		io.stderr:write("firewall: blocked clients can still reach the AP itself; "
+			.. "install kmod-nft-bridge\n")
+	end
 	return true
 end
 
