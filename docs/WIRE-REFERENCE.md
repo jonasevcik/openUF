@@ -2614,8 +2614,9 @@ totals and **overwrites** `wifi_tx_retries_percentage` with `wifi.k.bLwwMKkr`: �
 (Δretries + Δattempts + Δdropped) × 100, rounded to 0.1 (`devmgr.TtZhv`). Without a per-station
 `tx_retries` every client reads "TX Retries 0.0%". `wifi_tx_dropped` is read from the same
 delta but is not in the diffed key list, so its delta is 0 whatever is sent; openUF sends it
-anyway as the lifetime count. **`wifi_tx_attempts` excludes retries**: firmware 4.0.15 sends no
-`wifi_tx_attempts` at all, so the controller is the only source, and every rate it computes
+anyway as the lifetime count. **`wifi_tx_attempts` excludes retries**: firmware 4.0.15 sends none, and how 4.3.28 and 6.8.2
+count theirs (`mcad` names `wifi_tx_attempts` beside `wifi_tx_success`) is unread, so the
+controller is the source: every rate it computes
 from the field (client, `stat.ap` `tx_retries_percentage_max`, per band) uses retries +
 attempts + dropped as the denominator, while the disconnect-time session archive fills
 `wifi_tx_attempts` from `wifi_tx_packets`. Sending `tx_packets + tx_retries` counts the retries
