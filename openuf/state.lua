@@ -191,6 +191,18 @@ function M.load()
 	st.blocked_stas = {}
 	for i, e in ipairs(entries) do st.blocked_stas[i] = e[2] end
 
+	-- A key that is not 32 hex digits encrypts nothing the controller can
+	-- read, and only an unadopted device can be given a new one.
+	if #st.authkey ~= 32 or st.authkey:find("[^0-9a-fA-F]") then
+		if M._warned_authkey ~= st.authkey then
+			M._warned_authkey = st.authkey
+			io.stderr:write("state: authkey is not 32 hex digits -- the device will appear unadopted\n")
+		end
+		st.adopted = false
+		-- or a re-adoption could keep it and answer noop instead of pushing
+		st.cfgversion = ""
+	end
+
 	-- Security invariant: never use a custom key when not adopted
 	if not st.adopted then
 		st.authkey = M.DEFAULT_KEY

@@ -35,24 +35,20 @@ function M.bin_to_hex(bin)
 	return (bin:gsub(".", function(c) return string.format("%02x", string.byte(c)) end))
 end
 
+M._urandom = "/dev/urandom"
+
 -- Generate a random binary string of `len` bytes (default 16)
 function M.random_iv(len)
 	len = len or 16
 	if M._random_bytes then
 		return M._random_bytes(len)
 	end
-	-- Try /dev/urandom (available on Linux and macOS)
-	local f = io.open("/dev/urandom", "rb")
-	if f then
-		local bytes = f:read(len)
-		f:close()
-		if bytes and #bytes == len then return bytes end
-	end
-	-- Last resort: math.random (weak, only if /dev/urandom unavailable)
-	math.randomseed(os.time())
-	local t = {}
-	for i = 1, len do t[i] = string.char(math.random(0, 255)) end
-	return table.concat(t)
+	local f = io.open(M._urandom, "rb")
+	local bytes = f and f:read(len)
+	if f then f:close() end
+	-- No weaker fallback: a repeated GCM IV gives away the key.
+	if not bytes or #bytes ~= len then error("crypto: cannot read " .. M._urandom) end
+	return bytes
 end
 
 -- PKCS#7 pad to block boundary

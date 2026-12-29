@@ -58,6 +58,19 @@ return {
 		end
 	},
 	{
+		-- A clock-seeded math.random repeats an IV within the second, which
+		-- under GCM gives the key away. Better to send nothing.
+		name = "crypto: random_iv raises rather than falling back to math.random",
+		fn = function()
+			local orig = crypto._urandom
+			crypto._urandom = "/nonexistent/urandom"
+			local ok, err = pcall(crypto.random_iv, 16)
+			crypto._urandom = orig
+			assert_false(ok, "no weak bytes")
+			assert_true(tostring(err):find("/nonexistent/urandom", 1, true) ~= nil, "names the source")
+		end
+	},
+	{
 		name = "crypto: random_iv injectable override works",
 		fn = function()
 			local called = false

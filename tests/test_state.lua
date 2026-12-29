@@ -77,6 +77,41 @@ return {
 		end
 	},
 	{
+		-- Every writer validates the key, so this is a hand-edited or damaged
+		-- file. Encrypting with it fails on every inform, with no way for the
+		-- controller to re-adopt while `adopted` stands.
+		name = "state: load drops an authkey that is not 32 hex digits, and the adoption",
+		fn = function()
+			with_tmp(function()
+				local orig = io.stderr
+				for _, bad in ipairs({"", "aabb", string.rep("g", 32), string.rep("a", 33)}) do
+					state.save({authkey = bad, adopted = true, cfgversion = "v1",
+						inform_url = "http://unifi:8080/inform"})
+					local said = {}
+					state._warned_authkey = nil
+					io.stderr = {write = function(_, s) said[#said + 1] = s end}
+					local loaded = state.load()
+					io.stderr = orig
+					assert_eq(loaded.authkey, DEFKEY, "default key for " .. bad)
+					assert_eq(loaded.adopted, false, "shows up as pending for " .. bad)
+					assert_eq(loaded.cfgversion, "", "and is provisioned again")
+					assert_true(#said == 1 and (bad == "" or not said[1]:find(bad, 1, true)),
+						"said once, without the key")
+				end
+				-- announce loads state on every tick: one line, not one per load
+				state.save({authkey = "aabb", adopted = true})
+				local lines = 0
+				state._warned_authkey = nil
+				io.stderr = {write = function() lines = lines + 1 end}
+				state.load(); state.load()
+				io.stderr = orig
+				assert_eq(lines, 1, "said once for one bad key")
+				state.save({authkey = string.rep("A", 32), adopted = true})
+				assert_eq(state.load().adopted, true, "upper case is hex too")
+			end)
+		end
+	},
+	{
 		name = "state: load preserves custom authkey when adopted=true",
 		fn = function()
 			with_tmp(function()
@@ -272,7 +307,7 @@ return {
 			-- must not be renamed over the good one, which load() would read
 			-- as "not adopted, default key".
 			with_tmp(function()
-				state.save({adopted = true, authkey = "f00d"})
+				state.save({adopted = true, authkey = string.rep("f00d", 8)})
 				local orig_open = state._open
 				for _, fail in ipairs({"write", "close"}) do
 					local opened
@@ -291,7 +326,7 @@ return {
 							end,
 						}
 					end
-					local ok, err = pcall(state.save, {adopted = true, authkey = "beef"})
+					local ok, err = pcall(state.save, {adopted = true, authkey = string.rep("beef", 8)})
 					state._open = orig_open
 					assert_false(ok, fail .. " failure raises")
 					assert_true(tostring(err):find("No space left", 1, true) ~= nil,
@@ -301,7 +336,7 @@ return {
 					assert_nil(left, fail .. ": the temp file is removed")
 					local st = state.load()
 					assert_true(st.adopted, fail .. ": still adopted")
-					assert_eq(st.authkey, "f00d", fail .. ": the old key survives")
+					assert_eq(st.authkey, string.rep("f00d", 8), fail .. ": the old key survives")
 				end
 			end)
 		end
@@ -346,7 +381,7 @@ return {
 						close = function() return real:close() end,
 					}
 				end
-				local ok, err = pcall(state.save, {adopted = true, authkey = "f00d"})
+				local ok, err = pcall(state.save, {adopted = true, authkey = string.rep("f00d", 8)})
 				state._open, state._execute = orig_open, orig_exec
 				assert_true(ok, tostring(err))
 				assert_eq(#events, 2, "one command, one write")
@@ -392,7 +427,7 @@ return {
 		name = "state: save replaces the file atomically and leaves no temp behind",
 		fn = function()
 			with_tmp(function()
-				state.save({adopted = true, authkey = "f00d"})
+				state.save({adopted = true, authkey = string.rep("f00d", 8)})
 				local h = io.popen("ls '" .. TMP .. "'.tmp* 2>/dev/null")
 				local left = h:read("*a")
 				h:close()
@@ -405,10 +440,10 @@ return {
 				-- the same property is what stops a power cut mid-write from
 				-- costing the adoption.
 				os.execute("chmod 0444 '" .. TMP .. "'")
-				local ok = pcall(state.save, {adopted = true, authkey = "beef"})
+				local ok = pcall(state.save, {adopted = true, authkey = string.rep("beef", 8)})
 				os.execute("chmod 0644 '" .. TMP .. "' 2>/dev/null")
 				assert_true(ok, "an unwritable-but-replaceable state file is still saved")
-				assert_eq(state.load().authkey, "beef", "and it holds the new contents")
+				assert_eq(state.load().authkey, string.rep("beef", 8), "and it holds the new contents")
 			end)
 		end
 	},
@@ -417,7 +452,7 @@ return {
 		fn = function()
 			with_tmp(function()
 				local f = io.open(TMP, "w")
-				f:write('{"adopted":true,"authkey":"f00d"')   -- truncated
+				f:write('{"adopted":true,"authkey":"f00df00df00df00df00df00df00df00d"')   -- truncated
 				f:close()
 				local warned = with_stderr(function()
 					local st = state.load()
@@ -444,7 +479,7 @@ return {
 			state._state_file = path
 			local ok, err = pcall(function()
 				state.save({
-					adopted = true, authkey = "f00d",
+					adopted = true, authkey = string.rep("f00d", 8),
 					mac = "00:00:5e:00:53:16", led_enabled = false,
 					locating = true, locate_prev_trigger = "phy0tpt",
 					ip_mode = "static", swvlan_backup = {["10"] = "0t 2 3"},
@@ -461,7 +496,7 @@ return {
 
 				-- Absent stays absent: readers test `~= nil` for "never set",
 				-- so a field must not materialise out of nowhere.
-				state.save({adopted = true, authkey = "f00d"})
+				state.save({adopted = true, authkey = string.rep("f00d", 8)})
 				local bare = state.load()
 				assert_nil(bare.led_enabled, "an unset field loads as nil, not false")
 				assert_nil(bare.swvlan_backup, "and not as an empty table")
@@ -470,13 +505,14 @@ return {
 				-- type must be dropped at the boundary rather than reaching a
 				-- caller that will index it.
 				local f = io.open(path, "w")
-				f:write('{"adopted":true,"authkey":"f00d","blocked_stas":"not-a-table",'
+				f:write('{"adopted":true,"authkey":"f00df00df00df00df00df00df00df00d","blocked_stas":"not-a-table",'
 					.. '"led_enabled":"yes","mac":42}')
 				f:close()
 				local bad = state.load()
 				assert_eq(type(bad.blocked_stas), "table", "bad blocked_stas falls to the default")
 				assert_nil(bad.led_enabled, "a string led_enabled is refused")
 				assert_nil(bad.mac, "a numeric mac is refused")
+				assert_true(bad.adopted, "the rest of the file was read")
 			end)
 			state._state_file = orig
 			os.remove(path)
