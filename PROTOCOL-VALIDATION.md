@@ -1260,6 +1260,22 @@ list comes from the `fw-update.ui.com` firmware API.
 
 ---
 
+## Reported by others: Network 11.0.104
+
+From [issue #3](https://github.com/jonasevcik/openUF/issues/3): an emulator written from these
+notes, against Network 10.6.109 and 11.0.104 (UniFi OS Server 6.0.24 and a real gateway).
+**Not reproduced here.**
+
+| Topic | Report |
+|---|---|
+| Unchanged from 10.6 | TNBU framing (packet version 1), CBC before adoption and GCM after, adoption by `cmd/devmgr adopt` without SSH, `block-sta`/`unblock-sta` to every AP and `kick-sta` to the client's |
+| `vap_table[].id` / `wlanconf_id` | Must be the `aaa.<n>.id` received, there a small integer rather than the `_id` of `rest/wlanconf` |
+| `mgmt_cfg` | No `inform_url` any more; `setparam` carries `blocked_sta` from adoption on |
+| `cmd` messages | `_id` and `device_id` are UUIDs, `datetime` is integer milliseconds |
+| 6 GHz | Radio `{name:"radio2", radio:"6e"}`, VAP and client `radio:"6e"`; an old announced firmware version leaves the device "updating" (8.8.14.x worked); a WPA2/WPA3 mixed WLAN silently loses `6g` from `wlan_bands`; APs must not share BSSIDs |
+| MLO | A client sent with `is_mlo: true` disappears from the client list |
+| Client list | A blocked client is not listed even while an AP reports it; without `satisfaction` the score shows 0 |
+
 ## Open questions
 
 - **What Conservative Multicast Suppression means on a real UniFi AP.** The controller sends a
