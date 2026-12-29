@@ -1247,7 +1247,7 @@ drop otherwise.
 ### `radio.<n>.*` — per-radio config
 
 `phyname` (`radio0`), `channel` (integer or the literal `auto`), `txpower` (integer or
-`auto`), `txpower_mode` (`auto`/`custom`/`disabled`), `status`, `ieee_mode`. When no radio is
+`auto`), `txpower_mode` (`auto`/`custom`/`low`/`medium`/`high`/`disabled`), `status`, `ieee_mode`. When no radio is
 provisionable the blob contains the literal comment `# no wlan provisioned as no radio found`
 and the **unindexed** `radio.status=disabled` — see
 [`radio_table` must not be empty](#radio_table-entry). Do not confuse it with the **indexed**
@@ -1751,6 +1751,12 @@ port membership.
 byte-identical to the no-override state. Teardown is therefore expressible: absence means
 default (untagged on the management VLAN, all others tagged), the same convention used
 everywhere else in this format.
+
+### Transmit power: the mode wins over `radio.<n>.txpower`
+
+After a custom value, `txpower_mode=auto` still arrives with the old dBm in `txpower`, even when
+the REST write omits `tx_power` (10.6.106). `low`, `medium` and `high` carry a number too, and
+openUF applies it as sent.
 
 ### `radio.<n>.status` — per-radio disable
 

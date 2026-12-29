@@ -2230,6 +2230,14 @@ return {
 			local radio_table = inform._parse_wifi_system_cfg(sys_cfg)
 			assert_eq(#radio_table, 2, "two radios parsed")
 			assert_eq(radio_table[1].min_rssi_enabled, true, "radio0 minrssi enabled")
+
+			-- 10.6.106 keeps sending the last custom dBm after a switch to
+			-- Auto; the mode is what says which one is meant.
+			local rt = inform._parse_wifi_system_cfg(
+				"radio.1.phyname=radio0\nradio.1.txpower_mode=auto\nradio.1.txpower=11\n"
+				.. "radio.2.phyname=radio1\nradio.2.txpower_mode=custom\nradio.2.txpower=13\n")
+			assert_eq(rt[1].tx_power, "auto", "auto beats the stale number")
+			assert_eq(rt[2].tx_power, 13, "custom keeps it")
 			assert_eq(radio_table[1].min_rssi, 15, "radio0 minrssi raw wire value (not dBm)")
 			-- Explicit false, not nil: an absent stamgr block is the wire's
 			-- disable signal, and nil would let a stale minrssi_enabled=1
