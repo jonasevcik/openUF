@@ -1638,6 +1638,13 @@ return {
 				assert_eq(#cmds, 0, "and hostapd is not even searched")
 				assert_false(probe("let x = 'psk-sae';", true),
 					"a generator without the server options -> not supported")
+				sysinfo._eap_supported_cache = nil
+				sysinfo._read_file = function(path)
+					if path == "/lib/netifd/hostapd.sh" then return "append_auth_server() {" end
+				end
+				sysinfo._run_cmd = function() return "yes\n" end
+				assert_true(sysinfo.eap_supported(), "24.10's hostapd.sh")
+				sysinfo._eap_supported_cache = false
 				sysinfo._read_file = function() error("probed twice") end
 				assert_false(sysinfo.eap_supported(), "cached")
 			end)

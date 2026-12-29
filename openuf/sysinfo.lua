@@ -995,13 +995,18 @@ M._eap_supported_cache = nil
 -- This answers one question -- should apply_config warn? -- because a device
 -- running a basic wpad brings the BSS up and then authenticates nobody, with
 -- nothing logged anywhere. Both halves are needed: the generator must know the
--- server options (ap.uc, iface_authentication_server) and the binary must
--- carry the RADIUS client.
+-- server options (ap.uc, iface_authentication_server; hostapd.sh on 24.10 and
+-- earlier) and the binary must carry the RADIUS client.
 function M.eap_supported()
 	if M._eap_supported_cache ~= nil then return M._eap_supported_cache end
 	local found = false
 	local gen = M._read_file("/usr/share/ucode/wifi/ap.uc")
-	if gen and gen:find("auth_server_addr", 1, true) then
+	local knows = gen and gen:find("auth_server_addr", 1, true)
+	if not gen then
+		local legacy = M._read_file("/lib/netifd/hostapd.sh")
+		knows = legacy and legacy:find("append_auth_server", 1, true)
+	end
+	if knows then
 		found = M._run_cmd("grep -qF 'auth_server_addr' /usr/sbin/hostapd && echo yes")
 			:find("yes", 1, true) ~= nil
 	end

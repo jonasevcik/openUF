@@ -551,6 +551,61 @@ local function add_bss_option(extra, line)
 	t[#t + 1] = line
 end
 
+-- OpenWrt 24.10 and earlier write hostapd.conf with /lib/netifd/hostapd.sh.
+function M.legacy_wifi_scripts()
+	return M._read_file("/usr/share/ucode/wifi/ap.uc") == nil
+		and M._read_file("/lib/netifd/hostapd.sh") ~= nil
+end
+
+-- The names hostapd.sh reads. On 25.12 they are schema aliases of the ones
+-- apply_config writes; 24.10 ignores those without a word.
+local LEGACY_NAMES = {
+	auth_server_addr             = "auth_server",
+	auth_server_port             = "auth_port",
+	auth_server_shared_secret    = "auth_secret",
+	acct_server_addr             = "acct_server",
+	acct_server_port             = "acct_port",
+	acct_server_shared_secret    = "acct_secret",
+	radius_acct_interim_interval = "acct_interval",
+	nas_identifier               = "nasid",
+	okc                          = "auth_cache",
+}
+
+-- Rewrite one VAP's options for hostapd.sh.
+local function legacy_options(extra, ssid, eap_bss)
+	for new, old in pairs(LEGACY_NAMES) do
+		if extra[new] ~= nil then extra[old], extra[new] = extra[new], nil end
+	end
+	-- It joins dae_client and dae_secret itself, on an Enterprise BSS only.
+	if extra.radius_das_client then
+		local client, secret = tostring(extra.radius_das_client):match("^(%S+) (.+)$")
+		if eap_bss and client then
+			extra.dae_client, extra.dae_secret = client, secret
+			extra.dae_port = extra.radius_das_port
+		else
+			io.stderr:write(("openuf: %s: this OpenWrt release has RADIUS Dynamic "
+				.. "Authorization on Enterprise WLANs only -- not set\n"):format(tostring(ssid)))
+			extra.openuf_das_dispatch, extra.openuf_das_from = nil, nil
+		end
+		extra.radius_das_client, extra.radius_das_port = nil, nil
+	end
+	-- hostapd.sh word-splits the raw lines: "a=b c" would arrive as "a=b"
+	-- and a line "c" that hostapd refuses to start on.
+	if type(extra.hostapd_bss_options) == "table" then
+		local kept = {}
+		for _, line in ipairs(extra.hostapd_bss_options) do
+			if tostring(line):find("%s") then
+				io.stderr:write(("openuf: %s: hostapd option %s has a space, which this "
+					.. "OpenWrt release cannot pass on -- left out\n")
+					:format(tostring(ssid), tostring(line):match("^[^=]*")))
+			else
+				kept[#kept + 1] = line
+			end
+		end
+		extra.hostapd_bss_options = kept[1] and kept or nil
+	end
+end
+
 -- The encryption values whose auth_type lands in ap.uc's EAP branch, which is
 -- the only place (besides ppsk) that calls iface_authentication_server(). On
 -- any other BSS the auth_server_* wifi-iface options are stored and never
@@ -1884,6 +1939,7 @@ function M.apply_config(resp, cfg, opts)
 	local radio_table   = resp.radio_table   or {}
 	local vap_table     = resp.vap_table     or {}
 	local cpueth = cfg and cfg.net and cfg.net.lan_cpueth
+	local legacy = M.legacy_wifi_scripts()
 
 	-- "Minimum Data Rate" arrives per WLAN but OpenWrt's rate options are
 	-- per radio, so every VAP sharing a radio has to collapse to one setting.
@@ -2182,6 +2238,7 @@ function M.apply_config(resp, cfg, opts)
 			-- iface_accounting_server() IS called unconditionally, so the
 			-- accounting servers always go through UCI.
 			local eap_bss = EAP_ENC[SECURITY_MAP[vap.security] or ""] or false
+			-- hostapd.sh takes the server options on every auth type.
 			if vap.radius then
 				local function servers(list, kind, addr_opt, port_opt, secret_opt, raw)
 					local first = list and list[1]
@@ -2214,7 +2271,7 @@ function M.apply_config(resp, cfg, opts)
 					end
 				end
 				servers(vap.radius.auth, "authentication", "auth_server_addr",
-					"auth_server_port", "auth_server_shared_secret", not eap_bss)
+					"auth_server_port", "auth_server_shared_secret", not (eap_bss or legacy))
 				servers(vap.radius.acct, "accounting", "acct_server_addr",
 					"acct_server_port", "acct_server_shared_secret")
 				if vap.radius.interim_interval then
@@ -2256,6 +2313,9 @@ function M.apply_config(resp, cfg, opts)
 			-- wpa_psk_radius=2 and leaves the passphrase out (ap.uc's
 			-- `case psk`), turning the WLAN into a per-user-PSK one nobody
 			-- could join with the configured key -- a different UniFi feature.
+			-- hostapd.sh adds a =2 of its own beside the servers on a PSK or open
+			-- BSS, but a MAC filter writes macaddr_acl after it; raw lines come
+			-- last, so this one stands.
 			if vap.mac_auth then add_bss_option(extra, "macaddr_acl=2") end
 			-- Hotspot 2.0 / Passpoint. Two gates in the ucode generator:
 			-- iw_enabled turns on iface_interworking (the Interworking element
@@ -2595,6 +2655,12 @@ function M.apply_config(resp, cfg, opts)
 				-- OWE WLAN neither flag is ever set, so the option goes in raw:
 				-- without it hostapd creates its own brvlan<id> and moves the
 				-- VLAN netdev out of br-openuf<id>.
+				if legacy and (vap.security == "open" or vap.security == "owe") then
+					-- it writes vlan_file only where it allows dynamic VLANs
+					io.stderr:write(("openuf: %s: this OpenWrt release does not apply "
+						.. "MAC-based VLANs on an open WLAN -- clients stay on the WLAN's "
+						.. "own network\n"):format(tostring(vap.ssid)))
+				end
 				if not extra.dynamic_vlan then
 					if vap.security == "open" or vap.security == "owe" then
 						add_bss_option(extra, "vlan_no_bridge=1")
@@ -2621,6 +2687,8 @@ function M.apply_config(resp, cfg, opts)
 					})
 				end
 			end
+
+			if legacy then legacy_options(extra, vap.ssid, eap_bss) end
 
 			local section = M.wlan_add(vap.radio, vap.ssid, vap.security,
 				vap.x_passphrase, extra, network, vap.wlanconf_id, vap.pairwise,
@@ -3267,14 +3335,16 @@ function M.das_plan()
 	local port, out = nil, {}
 	each_iface(function(s)
 		if s.disabled == "1" or not s.openuf_wlanconf_id or not s.openuf_das_dispatch then return end
+		-- dae_*: what legacy_options wrote for hostapd.sh
 		local secret = type(s.radius_das_client) == "string"
 			and s.radius_das_client:match("^127%.0%.0%.1 (.+)$")
-		local hport = tonumber(s.radius_das_port)
+			or s.dae_client == "127.0.0.1" and s.dae_secret
+		local hport = tonumber(s.radius_das_port or s.dae_port)
 		if not (secret and hport) then return end
 		port = port or tonumber(s.openuf_das_dispatch)
 		local from = s.openuf_das_from
 		if type(from) ~= "table" then from = {from} end
-		out[#out + 1] = {device = s.device, ssid = s.ssid, nas_id = s.nas_identifier,
+		out[#out + 1] = {device = s.device, ssid = s.ssid, nas_id = s.nas_identifier or s.nasid,
 			port = hport, secret = secret, from = from}
 	end)
 	return port, out

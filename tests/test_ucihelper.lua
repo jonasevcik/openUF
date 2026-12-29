@@ -3302,6 +3302,103 @@ return {
 		end
 	},
 	{
+		-- OpenWrt 24.10's hostapd.sh reads the old option names and ignores
+		-- the canonical ones without a word (checked by running it).
+		name = "ucihelper: on a legacy wifi generator the RADIUS options take the names it reads",
+		fn = function()
+			with_ucihelper(function(db)
+				ucihelper._read_file = function(path)
+					if path == "/lib/netifd/hostapd.sh" then return "append_auth_server" end
+				end
+				local plugins = ucihelper._plugins
+				ucihelper._plugins = {vap_options = function(extra)
+					local t = extra.hostapd_bss_options or {}
+					t[#t + 1] = "a=b c"
+					t[#t + 1] = "d=e"
+					extra.hostapd_bss_options = t
+				end}
+				local ok, err = pcall(silently, function()
+					ucihelper.apply_config({radio_table = {}, vap_table = {
+						{ssid = "corp", radio = "radio0", security = "wpa2-enterprise", wlanconf_id = "w1",
+						 radius = {auth = {{ip = "192.0.2.10", port = "1812", secret = "s e c"}},
+							acct = {{ip = "192.0.2.12", port = "1813", secret = "b"}},
+							interim_interval = "600", nas_id = "ap",
+							das = {client = "127.0.0.1", secret = "hop it", port = "3801",
+								dispatch = {port = "3799", from = {}}}}},
+						{ssid = "guest", radio = "radio0", security = "open", mac_auth = true,
+						 wlanconf_id = "w2",
+						 radius = {auth = {{ip = "192.0.2.10", port = "1812", secret = "a"}},
+							acct = {},
+							das = {client = "192.0.2.11", secret = "x", port = "3802"}}},
+					}}, nil)
+				end)
+				ucihelper._plugins = plugins
+				assert_true(ok, tostring(err))
+				local s = db.wireless.openuf_radio0_corp
+				assert_eq(s.auth_server[1], "192.0.2.10")
+				assert_eq(s.auth_port, "1812")
+				assert_eq(s.auth_secret, "s e c")
+				assert_eq(s.acct_server[1], "192.0.2.12")
+				assert_eq(s.acct_port, "1813")
+				assert_eq(s.acct_secret, "b")
+				assert_eq(s.acct_interval, "600")
+				assert_eq(s.nasid, "ap")
+				assert_eq(s.dae_client, "127.0.0.1")
+				assert_eq(s.dae_secret, "hop it")
+				assert_eq(s.dae_port, "3801")
+				for _, k in ipairs({"auth_server_addr", "auth_server_shared_secret",
+						"nas_identifier", "radius_das_client", "radius_das_port"}) do
+					assert_nil(s[k], k)
+				end
+				assert_eq(table.concat(s.hostapd_bss_options, ","), "d=e",
+					"a line with a space would be split into two")
+				local g = db.wireless.openuf_radio0_guest
+				assert_eq(g.auth_server[1], "192.0.2.10", "hostapd.sh adds the ACL itself")
+				-- a MAC filter would put its own macaddr_acl after hostapd.sh's 2;
+				-- the raw line comes last and wins
+				assert_eq(table.concat(g.hostapd_bss_options, ","), "macaddr_acl=2,d=e",
+					"no raw server lines")
+				assert_nil(g.dae_client, "no DAS outside Enterprise there")
+				assert_nil(g.radius_das_client)
+				local port, plan = ucihelper.das_plan()
+				assert_eq(port, 3799)
+				assert_eq(#plan, 1)
+				assert_eq(plan[1].secret, "hop it")
+				assert_eq(plan[1].port, 3801)
+				assert_eq(plan[1].nas_id, "ap")
+			end)
+		end
+	},
+	{
+		name = "ucihelper: a legacy generator gets key caching by its name, and says what it cannot do",
+		fn = function()
+			with_ucihelper(function(db)
+				ucihelper._read_file = function(path)
+					if path == "/lib/netifd/hostapd.sh" then return "append_auth_server" end
+				end
+				local write = ucihelper._write_file
+				ucihelper._write_file = function() return true end
+				local said, orig = {}, io.stderr
+				io.stderr = {write = function(_, t) said[#said + 1] = t end}
+				local ok, err = pcall(function()
+					ucihelper.apply_config({radio_table = {}, vap_table = {
+						{ssid = "corp", radio = "radio0", security = "wpa2-enterprise", okc = true,
+						 radius = {auth = {{ip = "192.0.2.10", port = "1812", secret = "a"}}, acct = {}}},
+						{ssid = "guest", radio = "radio0", security = "open",
+						 mac_vlans = {{mac = "00:00:5e:00:53:01", vid = 20}}},
+					}, network_table = {}}, {net = {lan_cpueth = "eth1"}})
+				end)
+				io.stderr = orig
+				ucihelper._write_file = write
+				assert_true(ok, tostring(err))
+				assert_eq(db.wireless.openuf_radio0_corp.auth_cache, "1")
+				assert_nil(db.wireless.openuf_radio0_corp.okc)
+				assert_contains(table.concat(said), "does not apply MAC-based VLANs")
+				assert_not_nil(db.wireless.openuf_radio0_guest_vlan20, "planned, so it is the script that drops it")
+			end)
+		end
+	},
+	{
 		name = "ucihelper: MAC authentication on an EAP vap keeps the UCI server options",
 		fn = function()
 			-- The same WLAN setting, on a WLAN whose encryption lands in ap.uc's
