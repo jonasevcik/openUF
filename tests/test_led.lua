@@ -53,6 +53,29 @@ return {
 		end
 	},
 	{
+		-- A second set-locate while blinking reads "timer" back. That is the
+		-- blink itself, not what the LED was doing before the first one.
+		name = "led: a second locate_start keeps the first one's snapshot",
+		fn = function()
+			local current = "[phy0tpt] none timer"
+			local orig_w, orig_r = led._write_file, led._read_file
+			led._write_file = function(path, v)
+				if path:find("/trigger", 1, true) then current = "[" .. v .. "]" end
+				return true
+			end
+			led._read_file = function() return current end
+			led._saved_trigger = {}
+			local _, first = led.locate_start("x")
+			local _, second = led.locate_start("x")
+			led.locate_stop("x")
+			led._write_file, led._read_file = orig_w, orig_r
+			led._saved_trigger = {}
+			assert_eq(first, "phy0tpt", "the first snapshot")
+			assert_eq(second, "phy0tpt", "handed back again, not the blink")
+			assert_eq(current, "[phy0tpt]", "and restored")
+		end
+	},
+	{
 		name = "led: locate_stop writes trigger=none",
 		fn = function()
 			with_capture(function(writes)
@@ -222,14 +245,14 @@ return {
 	{
 		name = "led: a snapshot of the blink itself is refused, from either source",
 		fn = function()
-			-- What a second locate_start records when an earlier Locate is
-			-- still running: "timer" is the blink, not a thing to restore.
+			-- What a locate_start finds when an earlier Locate is still
+			-- running: "timer" is the blink, not a thing to restore.
 			-- Observed on real hardware -- an AX3000T's radio LED stayed on
 			-- the identify blink across three Locate cycles, each one
 			-- faithfully restoring what the last had left behind.
 			with_capture(function(writes)
 				local _, prev = led.locate_start("/sys/class/leds/mt76-phy0")
-				assert_eq(prev, "timer", "it does snapshot what it found")
+				assert_nil(prev, "the blink is not a snapshot")
 				led.locate_stop("/sys/class/leds/mt76-phy0")
 				assert_eq(writes[#writes].contents, "none",
 					"but stopping falls back to none rather than re-blinking")

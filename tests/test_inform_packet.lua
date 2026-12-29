@@ -4356,8 +4356,15 @@ return {
 				assert_eq(st.locate_prev_trigger, "phy0tpt",
 					"and the trigger it took over is in state, not just in memory")
 
-				-- The restart: a fresh module with no in-memory snapshot.
+				-- The restart: a fresh module with no in-memory snapshot. A
+				-- set-locate repeated now reads the blink, and must not take
+				-- its place in state.
 				inform._led._saved_trigger = {}
+				local read = inform._led._read_file
+				inform._led._read_file = function() return "none [timer] phy0tpt\n" end
+				inform.handle_response('{"_type":"cmd","cmd":"set-locate"}', st, cfg)
+				assert_eq(st.locate_prev_trigger, "phy0tpt", "the snapshot survives a repeat")
+				inform._led._read_file = read
 				inform.handle_response('{"_type":"cmd","cmd":"unset-locate"}', st, cfg)
 				assert_eq(writes[#writes].contents, "phy0tpt",
 					"the persisted trigger is what gets restored")

@@ -89,7 +89,12 @@ function M.locate_start(led)
 	local led_path = _resolve(led)
 	if not led_path then return false end
 	local prev = active_trigger(led_path)
-	M._saved_trigger[led_path] = prev
+	if prev == "timer" then
+		-- Already blinking: a repeated Locate. What it read is the blink.
+		prev = M._saved_trigger[led_path]
+	else
+		M._saved_trigger[led_path] = prev
+	end
 	M._write_file(led_path .. "/trigger", "timer")
 	M._write_file(led_path .. "/delay_on", "250")
 	M._write_file(led_path .. "/delay_off", "250")
@@ -110,9 +115,9 @@ end
 -- `prev` overrides the in-process snapshot and is how a Locate that spanned a
 -- restart is undone: this process never saw the start, so it has nothing
 -- remembered, and only the caller's persisted copy knows what the LED was on.
--- A snapshot of "timer" is refused from either source -- that is the blink
--- itself, recorded by a locate_start that ran while an earlier Locate was
--- still going, and writing it back would restore nothing.
+-- "timer" is refused from either source -- that is the blink itself, which a
+-- state.json written by an older version can hold, and writing it back would
+-- restore nothing.
 function M.locate_stop(led, prev)
 	local led_path = _resolve(led)
 	if not led_path then return false end

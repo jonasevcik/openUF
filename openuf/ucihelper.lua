@@ -2096,7 +2096,7 @@ function M.apply_config(resp, cfg, opts)
 			-- SAE tuning, as the firmware writes it (6.8.2 ubntbox). Only on a WLAN
 			-- that really offers SAE. sae_groups is a wifi-iface option;
 			-- hostapd's anti-clogging threshold and sync time are not, so they
-			-- go in as raw lines (hostapd_bss_options: per-BSS raw lines, ucode generator).
+			-- go in as raw lines (hostapd_bss_options: per-BSS raw lines; 24.10's hostapd.sh takes them too).
 			if vap.security == "wpa3" or vap.security == "wpa2/wpa3" then
 				if vap.sae_groups then extra.sae_groups = vap.sae_groups end
 				if vap.sae_anti_clogging then

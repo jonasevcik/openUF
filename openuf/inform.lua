@@ -5098,7 +5098,8 @@ function M.handle_response(json_str, st, cfg)
 				-- a restart can easily land between them, and only this copy
 				-- then knows what to put back. See M.run's startup handling.
 				local _, prev = M._led.locate_start(led_path)
-				st.locate_prev_trigger = prev
+				-- nil on a repeat this process never saw the start of.
+				st.locate_prev_trigger = prev or st.locate_prev_trigger
 			else
 				M._led.locate_stop(led_path, st.locate_prev_trigger)
 				st.locate_prev_trigger = nil
@@ -7582,10 +7583,8 @@ function M.run(cfg, ufhw)
 	-- and unset-locate only ever arrives while someone is watching the
 	-- controller. Left alone the device comes back still blinking with no
 	-- snapshot of what the LED was on, and the next unset-locate -- if one
-	-- ever comes -- restores nothing. Worse, a second set-locate would
-	-- snapshot the blink itself as the thing to restore. Observed exactly
-	-- that on an AX3000T, whose radio LED stayed on the identify blink
-	-- across three Locate cycles.
+	-- ever comes -- restores nothing. An AX3000T's radio LED once stayed on
+	-- the identify blink across three Locate cycles that way.
 	if st.locating then
 		-- Only when the LED is really still blinking: a device that REBOOTED
 		-- mid-Locate comes back with the kernel's own default trigger already
