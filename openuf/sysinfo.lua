@@ -919,7 +919,7 @@ M._sae_supported_cache = nil
 -- SAE would make the controller push a config the radio cannot run.
 --
 -- Probed from the wifi config generator rather than by parsing a binary:
--- OpenWrt 24+ ships ucode wifi scripts that name the auth types they can
+-- OpenWrt 25.12 ships ucode wifi scripts that name the auth types they can
 -- emit ('sae', 'psk-sae'), and older releases express the same in
 -- hostapd.sh. Both are plain file reads, no process spawn.
 function M.sae_supported()
@@ -945,7 +945,7 @@ M._owe_supported_cache = nil
 -- halves are needed. `hostapd -v<feature>` exits 0 only when the running
 -- hostapd build has that feature compiled in (it exits 1 on a name it does not
 -- know), and transition mode is written as one wifi-iface with
--- owe_transition=1, which only the ucode generator (24.10+) expands into the
+-- owe_transition=1, which only the ucode generator (25.12+) expands into the
 -- hidden OWE BSS plus the open one.
 function M.owe_supported()
 	if M._owe_supported_cache ~= nil then return M._owe_supported_cache end
@@ -967,7 +967,7 @@ M._ppsk_supported_cache = nil
 -- Claimed to the controller as wifi_caps 0x100000; without it a PPSK WLAN is
 -- skipped entirely. Both halves are needed. The generator must turn
 -- wifi-station sections into a wpa_psk_file with vlanid= (ap.uc,
--- iface_wpa_stations, OpenWrt 24.10+), and hostapd must be built with VLAN
+-- iface_wpa_stations, OpenWrt 25.12+), and hostapd must be built with VLAN
 -- support: a build without it has no "from wpa_psk_file" log string and would
 -- ignore every key's VLAN. There is no -v<feature> probe for VLAN, so the
 -- binary is searched once.
@@ -1020,7 +1020,7 @@ M._hs20_supported_cache = nil
 --- ... " in 10.6.106's ubntconf/LsyaJoEysWb), so claiming it where it cannot be
 --- honoured would produce a WLAN that advertises Passpoint and answers no ANQP
 --- query. Both halves are needed: the generator must know the interworking
---- options (ap.uc, iface_interworking/iface_hs20, OpenWrt 24.10+) and the
+--- options (ap.uc, iface_interworking/iface_hs20, OpenWrt 25.12+) and the
 --- binary must be built with CONFIG_HS20 -- a build without it has no
 --- hs20_conn_capab option and would ignore every hs20_* line.
 function M.hs20_supported()

@@ -2350,7 +2350,7 @@ function M.apply_config(resp, cfg, opts)
 				end
 			end
 			if vap.owe_transition then
-				-- Enhanced Open transition mode: the ucode generator (24.10+,
+				-- Enhanced Open transition mode: the ucode generator (25.12+,
 				-- hostapd.uc/mac80211.sh) turns this one section into the
 				-- hidden OWE BSS plus an open BSS under the section's SSID,
 				-- each pointing at the other. The controller sends the same
