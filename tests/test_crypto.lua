@@ -375,4 +375,38 @@ return {
 			if not ok then error(err, 0) end
 		end
 	},
+	{
+		-- A luacrypto whose AEAD context cannot take AAD would leave the TNBU
+		-- header out of the tag: every GCM inform rejected, silently.
+		name = "crypto: luacrypto without updateAAD offers no GCM",
+		fn = function()
+			local preload = {openssl = package.preload.openssl, crypto = package.preload.crypto}
+			local loaded = {openssl = package.loaded.openssl, crypto = package.loaded.crypto}
+			local function load_with(ctx)
+				package.loaded.openssl, package.loaded.crypto = nil, nil
+				package.preload.openssl = function() error("lua-openssl absent") end
+				package.preload.crypto = function()
+					return {encrypt = function() end, aead = function() return ctx end}
+				end
+				return dofile("openuf/crypto.lua")
+			end
+			local ok, err = pcall(function()
+				local without = load_with({})
+				assert_false(without.gcm_available())
+				local zero = string.rep("0", 32)
+				for _, f in ipairs({
+					function() without.aes_gcm_encrypt(zero, string.rep("i", 16), "x", "hdr") end,
+					function() without.aes_gcm_decrypt(zero, string.rep("i", 16), "x", "t", "hdr") end,
+				}) do
+					local ran, why = pcall(f)
+					assert_false(ran)
+					assert_contains(tostring(why), "no GCM backend")
+				end
+				assert_true(load_with({updateAAD = function() end}).gcm_available())
+			end)
+			package.preload.openssl, package.preload.crypto = preload.openssl, preload.crypto
+			package.loaded.openssl, package.loaded.crypto = loaded.openssl, loaded.crypto
+			if not ok then error(err, 0) end
+		end
+	},
 }

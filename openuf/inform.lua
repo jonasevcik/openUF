@@ -463,6 +463,11 @@ end
 function M.build_packet(json_str, st)
 	local crypto = M._crypto  -- injectable seam, see the module top
 	local use_gcm = st.use_gcm and crypto.gcm_available()
+	if st.use_gcm and not use_gcm and not M._warned_no_gcm then
+		M._warned_no_gcm = true
+		io.stderr:write("inform: the controller asked for AES-GCM and no crypto "
+			.. "backend here can do it (install lua-openssl) -- sending CBC\n")
+	end
 	local payload = json_str
 
 	-- Compress with zlib if available

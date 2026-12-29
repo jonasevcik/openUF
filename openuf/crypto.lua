@@ -300,7 +300,25 @@ local function _xor(a, b)
 	return table.concat(out)
 end
 
--- AES-128-GCM encrypt (requires luacrypto with AEAD/GCM support)
+-- luacrypto's GCM is usable only where its context takes AAD: without it the
+-- header is left out of the tag and nothing openUF sends is accepted.
+local _legacy_gcm
+local function legacy_gcm()
+	if _legacy_gcm == nil then
+		local ok, takes = false, false
+		if _crypto_ok and _lcrypto.aead then
+			ok, takes = pcall(function()
+				local ctx = _lcrypto.aead("aes-128-gcm", string.rep("k", 16),
+					string.rep("i", 16), true)
+				return type(ctx.updateAAD) == "function"
+			end)
+		end
+		_legacy_gcm = ok and takes
+	end
+	return _legacy_gcm
+end
+
+-- AES-128-GCM encrypt (lua-openssl, or a luacrypto with updateAAD)
 -- aad: optional binary string for authenticated additional data (the 40-byte
 --      TNBU header per amd989/unifi-gateway; nil = no AAD)
 -- Returns: ciphertext (binary string), auth_tag (16-byte binary string)
@@ -326,10 +344,9 @@ function M.aes_gcm_encrypt(key_hex, iv, plaintext, aad)
 		local tag = ctx:ctrl(C.EVP_CTRL_GCM_GET_TAG, 16)
 		if by_hand then tag = _xor(tag, _aad_delta(key, aad, #ct)) end
 		return ct, tag
-	elseif _crypto_ok and _lcrypto.aead then
+	elseif legacy_gcm() then
 		local ctx = _lcrypto.aead("aes-128-gcm", key, iv, true)
-		-- Feed AAD if the luacrypto binding exposes updateAAD (version-dependent)
-		if aad and #aad > 0 and type(ctx.updateAAD) == "function" then
+		if aad and #aad > 0 then
 			ctx:updateAAD(aad)
 		end
 		local ct = ctx:update(plaintext)
@@ -365,9 +382,9 @@ function M.aes_gcm_decrypt(key_hex, iv, ciphertext, tag, aad)
 		local final = ctx:final()  -- verifies the tag; falsy on mismatch
 		if not final then error("aes_gcm_decrypt: authentication tag verification failed") end
 		return pt .. final
-	elseif _crypto_ok and _lcrypto.aead then
+	elseif legacy_gcm() then
 		local ctx = _lcrypto.aead("aes-128-gcm", key, iv, false)
-		if aad and #aad > 0 and type(ctx.updateAAD) == "function" then
+		if aad and #aad > 0 then
 			ctx:updateAAD(aad)
 		end
 		ctx:setTag(tag)
@@ -396,7 +413,7 @@ end
 -- Returns true if GCM is supported by the available backend
 function M.gcm_available()
 	return (_ossl_ok and _ossl.cipher ~= nil)
-		or (_crypto_ok and _lcrypto.aead ~= nil)
+		or legacy_gcm()
 end
 
 return M
