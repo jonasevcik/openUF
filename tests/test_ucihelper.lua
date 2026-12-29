@@ -1522,6 +1522,39 @@ return {
 		end
 	},
 	{
+		name = "ucihelper: ifname_isolation says for each netdev netifd lists whether it isolates clients",
+		fn = function()
+			with_ucihelper(function()
+				ucihelper._popen = function(cmd)
+					if cmd:find("hostapd bss_info", 1, true) then
+						return '{"owe_transition_ifname":"phy1-ap9"}'
+					end
+					return [[{
+					"radio0": {"up": true, "interfaces": [
+						{"ifname": "phy0-ap0", "config": {"isolate": true}},
+						{"ifname": "phy0-ap1", "config": {"isolate": false}},
+						{"ifname": "phy0-ap2", "config": {}},
+						{"config": {"isolate": true}}]},
+					"radio1": {"up": true, "interfaces": [
+						{"ifname": "phy1-ap0", "config": {"isolate": "1"}},
+						{"ifname": "phy1-ap1", "config": {"isolate": 1}},
+						{"ifname": "phy1-ap2", "config": {"ap_isolate": true}},
+						{"ifname": "phy1-ap3", "config": {"isolate": true, "owe_transition": true}}]}}]]
+				end
+				local got = ucihelper.ifname_isolation()
+				local rows = {}
+				for k, v in pairs(got) do rows[#rows + 1] = k .. "=" .. tostring(v) end
+				table.sort(rows)
+				assert_eq(table.concat(rows, " "),
+					"phy0-ap0=true phy0-ap1=false phy0-ap2=false phy1-ap0=true phy1-ap1=true "
+					.. "phy1-ap2=true phy1-ap3=true phy1-ap9=true",
+					"every listed netdev, the Enhanced Open peer included; an unlisted one is absent")
+				ucihelper._popen = function() return "" end
+				assert_eq(ucihelper.ifname_isolation(), nil, "no answer")
+			end)
+		end
+	},
+	{
 		name = "ucihelper: settled_radios lists the radios netifd finished setting up",
 		fn = function()
 			with_ucihelper(function()

@@ -3136,6 +3136,30 @@ function M.ap_ifnames()
 	return out
 end
 
+-- Whether each AP netdev's WLAN asks for Client Isolation: {netdev = bool}, or
+-- nil when netifd did not answer. A netdev netifd does not name (a radio being
+-- set up) is left out, which is not the same as false. `isolate` is what
+-- openUF writes and netifd reads; `ap_isolate` is the name a hand-written
+-- section may use for the same thing.
+function M.ifname_isolation()
+	local status = wireless_status()
+	if not status then return nil end
+	local out = {}
+	local function on(v) return v == true or v == 1 or v == "1" end
+	for _, radio in pairs(status) do
+		for _, i in ipairs(type(radio) == "table" and radio.interfaces or {}) do
+			if type(i.ifname) == "string" then
+				local c = type(i.config) == "table" and i.config or {}
+				local iso = on(c.isolate) or on(c.ap_isolate)
+				out[i.ifname] = iso
+				local peer = owe_transition_ifname(i)
+				if peer then out[peer] = iso end
+			end
+		end
+	end
+	return out
+end
+
 function M.get_ifname_for_radio(radio)
 	if not radio then return nil end
 	local status = wireless_status()

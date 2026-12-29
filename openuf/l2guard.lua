@@ -181,6 +181,13 @@ end
 -- Google Home stereo pair on the same radio could no longer find each
 -- other, for eleven days, while every other BSS on both APs was fine.
 -- Nothing in OpenWrt re-checks the flags, so this does.
+--
+-- Where Client Isolation was asked for, hairpin must be off instead, or the
+-- bridge hands the clients' frames back to each other. netifd knows this
+-- (system-linux.c: hairpin = (mcast2ucast or proxyarp) and not isolate), but
+-- hostapd turns hairpin on for proxy_arp regardless, and its config cannot
+-- tell a requested ap_isolate from a forced one. So the caller says which
+-- netdevs isolate.
 
 M._list_hostapd_confs = function()
 	local p = io.popen("ls /var/run/hostapd-phy*.conf 2>/dev/null")
@@ -235,28 +242,40 @@ function M.hairpin_wants(bsses)
 	return wants
 end
 
--- Re-assert the flags wherever they have gone missing. Writes only a flag
--- that reads back other than 1, and says so: a correction is the OpenWrt
--- race having happened, which should stay visible. Returns the number of
--- flags rewritten.
-function M.reconcile_hairpin()
+-- Re-assert the flags wherever they read wrong. Writes only such a flag, and
+-- says so: a correction is the OpenWrt race having happened, which should
+-- stay visible. isolation returns a map of netdev to whether its WLAN asks for
+-- Client Isolation (ucihelper.ifname_isolation); it costs a fork, so it is
+-- asked only when some BSS needs a flag. For a netdev it does not list, or
+-- with no map at all, hairpin_mode is not touched: either value would be a
+-- guess. Returns the number of flags rewritten.
+function M.reconcile_hairpin(isolation)
 	local bsses = {}
 	for _, path in ipairs(M._list_hostapd_confs()) do
 		for _, b in ipairs(M.parse_hostapd_bsses(M._read(path))) do bsses[#bsses + 1] = b end
 	end
 	local fixed = 0
-	for _, w in ipairs(M.hairpin_wants(bsses)) do
+	local wants = M.hairpin_wants(bsses)
+	local isolated = wants[1] and isolation and isolation()
+	for _, w in ipairs(wants) do
 		local base = "/sys/class/net/" .. w.ifname .. "/brport/"
-		local flags = {"hairpin_mode"}
-		if w.proxyarp then flags[2] = "proxyarp_wifi" end
+		local iso
+		if isolated then iso = isolated[w.ifname] end
+		local flags = {}
+		if iso ~= nil then flags[1] = "hairpin_mode" end
+		if w.proxyarp then flags[#flags + 1] = "proxyarp_wifi" end
 		for _, flag in ipairs(flags) do
+			local clear = iso and flag == "hairpin_mode"
+			local want = clear and "0" or "1"
 			local cur = M._read(base .. flag)
 			-- nil: the port is not enslaved (yet) -- nothing to fix.
-			if cur and cur:match("^%s*(%d+)") ~= "1" then
-				if M._write(base .. flag, "1") then
+			if cur and cur:match("^%s*(%d+)") ~= want then
+				if M._write(base .. flag, want) then
 					fixed = fixed + 1
-					io.stderr:write("openuf: l2guard: re-asserted " .. flag .. " on " .. w.ifname
-						.. " (ap_isolate is forced on; clients of this BSS could not reach each other)\n")
+					io.stderr:write("openuf: l2guard: " .. (clear and "cleared " or "re-asserted ")
+						.. flag .. " on " .. w.ifname .. (clear
+						and " (Client Isolation is on; the bridge would hand clients' frames back)\n"
+						or " (ap_isolate is forced on; clients of this BSS could not reach each other)\n"))
 				else
 					io.stderr:write("openuf: l2guard: could not set " .. flag .. " on " .. w.ifname .. "\n")
 				end

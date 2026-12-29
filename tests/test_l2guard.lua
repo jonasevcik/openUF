@@ -66,6 +66,10 @@ local function with_stderr(fn)
 	return table.concat(buf)
 end
 
+-- Every netdev known, none with Client Isolation.
+local nobody = setmetatable({}, {__index = function() return false end})
+local function NOBODY_ISOLATES() return nobody end
+
 return {
 	{
 		name = "l2guard: parse sorts the ten captured rules into their four shapes",
@@ -233,8 +237,8 @@ return {
 			l2guard._write = function(p, v) writes[#writes + 1] = p; sysfs[p] = v .. "\n"; return true end
 			local first, second
 			local out = with_stderr(function()
-				first = l2guard.reconcile_hairpin()
-				second = l2guard.reconcile_hairpin()
+				first = l2guard.reconcile_hairpin(NOBODY_ISOLATES)
+				second = l2guard.reconcile_hairpin(NOBODY_ISOLATES)
 			end)
 			l2guard._list_hostapd_confs, l2guard._read, l2guard._write = orig.list, orig.read, orig.write
 
@@ -256,14 +260,68 @@ return {
 			l2guard._write = function() return false end
 			local n_absent, n_fail
 			local out = with_stderr(function()
-				n_absent = l2guard.reconcile_hairpin()
+				n_absent = l2guard.reconcile_hairpin(NOBODY_ISOLATES)
 				sysfs["/sys/class/net/phy0-ap0/brport/hairpin_mode"] = "0"
-				n_fail = l2guard.reconcile_hairpin()
+				n_fail = l2guard.reconcile_hairpin(NOBODY_ISOLATES)
 			end)
 			l2guard._list_hostapd_confs, l2guard._read, l2guard._write = orig.list, orig.read, orig.write
 			assert_eq(n_absent, 0, "no brport: nothing to do")
 			assert_eq(n_fail, 0, "a failed write is not counted")
 			assert_contains(out, "could not set hairpin_mode on phy0-ap0", "and is reported")
+		end
+	},
+	{
+		-- netifd's rule: hairpin = (mcast2ucast or proxy_arp) and not isolate.
+		-- hostapd turns it on for Proxy ARP whatever was asked for, so on an
+		-- isolated WLAN it has to be turned off, not left.
+		name = "l2guard: reconcile_hairpin asks for isolation only when a BSS needs a flag",
+		fn = function()
+			local orig = l2guard._list_hostapd_confs
+			l2guard._list_hostapd_confs = function() return {} end
+			local asked = false
+			local n = l2guard.reconcile_hairpin(function() asked = true return {} end)
+			l2guard._list_hostapd_confs = orig
+			assert_eq(n, 0)
+			assert_false(asked)
+		end
+	},
+	{
+		name = "l2guard: reconcile_hairpin keeps hairpin off where Client Isolation is on",
+		fn = function()
+			local base = "/sys/class/net/phy0-ap0/brport/"
+			local sysfs = {[base .. "hairpin_mode"] = "1\n", [base .. "proxyarp_wifi"] = "0\n"}
+			local orig = {list = l2guard._list_hostapd_confs, read = l2guard._read, write = l2guard._write}
+			l2guard._list_hostapd_confs = function() return {"c"} end
+			l2guard._read = function(p) if p == "c" then return HOSTAPD_PHY0 end return sysfs[p] end
+			l2guard._write = function(p, v) sysfs[p] = v .. "\n"; return true end
+			local first, second
+			local out = with_stderr(function()
+				first = l2guard.reconcile_hairpin(function() return {["phy0-ap0"] = true} end)
+				second = l2guard.reconcile_hairpin(function() return {["phy0-ap0"] = true} end)
+			end)
+			l2guard._list_hostapd_confs, l2guard._read, l2guard._write = orig.list, orig.read, orig.write
+			assert_eq(sysfs[base .. "hairpin_mode"], "0\n", "hairpin cleared")
+			assert_eq(sysfs[base .. "proxyarp_wifi"], "1\n", "proxy ARP still re-asserted, as netifd sets it")
+			assert_eq(first, 2, "both written once")
+			assert_eq(second, 0, "idempotent")
+			assert_contains(out, "cleared hairpin_mode on phy0-ap0 (Client Isolation", "says why")
+		end
+	},
+	{
+		name = "l2guard: reconcile_hairpin leaves hairpin alone when isolation cannot be read",
+		fn = function()
+			local base = "/sys/class/net/phy0-ap0/brport/"
+			local sysfs = {[base .. "hairpin_mode"] = "0", [base .. "proxyarp_wifi"] = "1"}
+			local orig = {list = l2guard._list_hostapd_confs, read = l2guard._read, write = l2guard._write}
+			l2guard._list_hostapd_confs = function() return {"c"} end
+			l2guard._read = function(p) if p == "c" then return HOSTAPD_PHY0 end return sysfs[p] end
+			local writes = 0
+			l2guard._write = function() writes = writes + 1; return true end
+			-- No answer at all, and an answer that does not list this netdev (a
+			-- radio still being set up has no netdev names).
+			local n = l2guard.reconcile_hairpin(nil) + l2guard.reconcile_hairpin(function() return {["phy9-ap0"] = false} end)
+			l2guard._list_hostapd_confs, l2guard._read, l2guard._write = orig.list, orig.read, orig.write
+			assert_eq(n + writes, 0, "nothing written on a guess")
 		end
 	},
 }

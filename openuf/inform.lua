@@ -6848,7 +6848,8 @@ function M._hairpin_resync()
 	local now = M._time()
 	if now < M._hairpin_next then return 0 end
 	M._hairpin_next = now + M.HAIRPIN_CHECK_INTERVAL
-	return M._l2guard.reconcile_hairpin()
+	local u = M._ucihelper
+	return M._l2guard.reconcile_hairpin(u and u.ifname_isolation)
 end
 
 -- Once a minute: keep usteer's AP-to-AP broadcasts off the VAPs

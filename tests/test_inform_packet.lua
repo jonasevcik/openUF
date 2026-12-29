@@ -6391,9 +6391,12 @@ return {
 	{
 		name = "inform: _hairpin_resync checks once a minute, whether or not the ebtables block was pushed",
 		fn = function()
-			local orig = {l2 = inform._l2guard, time = inform._time}
-			local calls = 0
-			inform._l2guard = {reconcile_hairpin = function() calls = calls + 1; return 1 end}
+			local orig = {l2 = inform._l2guard, time = inform._time, uci = inform._ucihelper}
+			local calls, given = 0, nil
+			local isolated = {["phy0-ap0"] = true}
+			local asked = 0
+			inform._ucihelper = {ifname_isolation = function() asked = asked + 1 return isolated end}
+			inform._l2guard = {reconcile_hairpin = function(set) calls, given = calls + 1, set; return 1 end}
 			local now = 5000
 			inform._time = function() return now end
 			inform._hairpin_next = 0
@@ -6405,9 +6408,11 @@ return {
 			inform._l2guard = {}
 			now = now + 60
 			local absent = inform._hairpin_resync()
-			inform._l2guard, inform._time = orig.l2, orig.time
+			inform._l2guard, inform._time, inform._ucihelper = orig.l2, orig.time, orig.uci
 			inform._hairpin_next = 0
+			assert_eq(given(), isolated, "told how to find the netdevs that isolate")
 			assert_eq(first, 1, "first tick checks")
+			assert_eq(asked, 1, "only the assertion's own call: the lookup is left to l2guard")
 			assert_eq(too_soon, 0, "rate-limited")
 			assert_eq(calls, 2, "checked again after a minute")
 			assert_eq(absent, 0, "a module without it is tolerated")
