@@ -276,7 +276,7 @@ end
 -- Returns true when UCI was changed and a reload was issued.
 function M.apply(sw, cfg, st, wireless_vlans, uplink_phys, uplink_ifname)
 	local has_wireless = wireless_vlans and #wireless_vlans > 0
-	if (not sw or not sw.enabled) and not has_wireless then return false end
+	if not (sw and (sw.enabled or sw.disabled)) and not has_wireless then return false end
 	if not cfg then return false end
 	-- dev.conf.vlan is a SWCONFIG requirement -- it is the physical port-number
 	-- map. A DSA board correctly has none (each socket is its own netdev), so
@@ -308,9 +308,21 @@ function M.apply(sw, cfg, st, wireless_vlans, uplink_phys, uplink_ifname)
 
 	-- Invert the per-port matrix into per-VLAN membership.
 	local members_by_vlan = {}
-	for port_idx, p in pairs((sw and sw.enabled and sw.ports) or {}) do
+	-- Switch ports the controller has turned off. `unsure`: the uplink socket
+	-- is unknown, so which ones those are cannot be said.
+	local off, unsure = {}, false
+	for port_idx, p in pairs((sw and (sw.enabled or sw.disabled) and sw.ports) or {}) do
 		local phys, why = M.physical_port(cfg, port_idx, uplink_phys)
-		if not phys then
+		if p.disabled then
+			if phys then off[phys] = true
+			else
+				unsure = unsure or why == "uplink port unknown"
+				io.stderr:write(("switchvlan: cannot disable port_idx %d (%s)\n")
+					:format(port_idx, why or "unmappable"))
+			end
+		elseif not sw.enabled then
+			-- gates off: any VLAN lines are not in force
+		elseif not phys then
 			io.stderr:write(("switchvlan: skipping port_idx %d (%s)\n")
 				:format(port_idx, why or "unmappable"))
 		else
@@ -412,19 +424,37 @@ function M.apply(sw, cfg, st, wireless_vlans, uplink_phys, uplink_ifname)
 	if cfg.vlan.cpu_wan then cpu_ports[tostring(cfg.vlan.cpu_wan)] = true end
 
 	local stock_edits = {}  -- section name -> new ports string
+	-- st.swvlan_stripped: vid -> the tokens openUF has taken out of that stock
+	-- section, so they can go back without overwriting anything else in it.
+	local stripped = {}
 	cursor:foreach("network", "switch_vlan", function(s)
 		local name = s[".name"]
 		if not name or name:match("^" .. OPENUF_VLAN_PREFIX) then return end
 		local vid = tonumber(s.vlan)
 		if not vid or not s.ports then return end
-		local out, changed_here, non_cpu_left = {}, false, false
+		local key = tostring(vid)
+		-- A ledger from an older openUF has only the backup: what it has
+		-- and the section lacks is what was taken.
+		local gone = (st.swvlan_stripped or st.swvlan_backup or {})[key]
+		stripped[key] = gone
+		local current, base, have, removed = {}, {}, {}, {}
 		for tok in tostring(s.ports):gmatch("%S+") do
+			current[#current + 1], base[#base + 1] = tok, tok
+			have[tok:match("^%d+") or tok] = true
+		end
+		for tok in (gone or ""):gmatch("%S+") do
+			if not have[tok:match("^%d+") or tok] then base[#base + 1] = tok end
+		end
+		local out, non_cpu_left = {}, false
+		for _, tok in ipairs(base) do
 			local num, tag = tok:match("^(%d+)(t?)$")
 			local keep = true
 			if num and not cpu_ports[num] then
 				local phys = tonumber(num)
 				local home = untagged_home[phys]
-				if excluded[vid] and excluded[vid][phys] then
+				if off[phys] then
+					keep = false
+				elseif excluded[vid] and excluded[vid][phys] then
 					if tag == "t" or (home and home ~= vid) then
 						keep = false
 					end
@@ -436,19 +466,22 @@ function M.apply(sw, cfg, st, wireless_vlans, uplink_phys, uplink_ifname)
 				out[#out + 1] = tok
 				if num and not cpu_ports[num] then non_cpu_left = true end
 			else
-				changed_here = true
+				removed[#removed + 1] = tok
 			end
 		end
-		if changed_here then
-			if vid == mgmt_vlan and not non_cpu_left then
-				io.stderr:write(("switchvlan: not stripping %s (management "
-					.. "VLAN %d) -- it would lose its last downstream port\n")
-					:format(name, vid))
-			else
-				stock_edits[name] = table.concat(out, " ")
-			end
+		if #removed > 0 and vid == mgmt_vlan and not non_cpu_left then
+			io.stderr:write(("switchvlan: not stripping %s (management "
+				.. "VLAN %d) -- it would lose its last downstream port\n")
+				:format(name, vid))
+			return
 		end
+		if unsure then return end
+		stripped[key] = #removed > 0 and table.concat(removed, " ") or nil
+		local want = table.concat(out, " ")
+		if want ~= table.concat(current, " ") then stock_edits[name] = want end
 	end)
+	-- Kept even when empty: absent means "see the backup".
+	st.swvlan_stripped = stripped
 
 	-- Reconcile: drop every openuf_swvlan* section this push no longer
 	-- wants. Without this, removing a VLAN in the controller left its
@@ -625,6 +658,7 @@ function M.dsa_members(sw, cfg, uplink_ifname)
 	table.sort(idxs)
 	for _, port_idx in ipairs(idxs) do
 		local p = sw.ports[port_idx]
+		if p.disabled then p = {} end   -- in no VLAN; see dsa_disabled
 		local ifname, why = M.dsa_ifname(cfg, port_idx, uplink_ifname)
 		if not ifname then
 			io.stderr:write(("switchvlan: skipping port_idx %s (%s)\n")
@@ -659,6 +693,28 @@ function M.dsa_members(sw, cfg, uplink_ifname)
 		end
 	end
 	for _, list in pairs(out) do table.sort(list) end
+	return out
+end
+
+-- {[ifname] = true} for the sockets the controller has turned off. The uplink,
+-- and every socket while it is unknown, is refused as dsa_ifname refuses it.
+function M.dsa_disabled(sw, cfg, uplink_ifname)
+	local out = {}
+	for port_idx, p in pairs((sw and sw.ports) or {}) do
+		if p.disabled then
+			local ifname, why = M.dsa_ifname(cfg, port_idx, uplink_ifname)
+			-- announce's address and the uplink lookup are read through this
+			-- interface's bridge.
+			if ifname and ifname == (cfg.net and cfg.net.lan_cpueth) then
+				ifname, why = nil, "the AP's own interface"
+			end
+			if ifname then out[ifname] = true
+			else
+				io.stderr:write(("switchvlan: cannot disable port_idx %s (%s)\n")
+					:format(tostring(port_idx), why or "unmappable"))
+			end
+		end
+	end
 	return out
 end
 
@@ -701,6 +757,10 @@ local function find_lan_bridge(cursor, br_name)
 	return found
 end
 
+local function link_set(ifname, state)
+	if util.valid_ifname(ifname) then M._exec("ip link set dev " .. ifname .. " " .. state) end
+end
+
 -- Apply a parsed switch table on a DSA board.
 --
 -- Moves each assigned socket out of br-lan and into its VLAN's bridge, and
@@ -725,7 +785,15 @@ function M.dsa_apply(sw, cfg, st, uplink_ifname)
 		return false
 	end
 
+	-- No socket can be told apart from the uplink: change nothing, rather
+	-- than tear down what holds the ones already moved.
+	if not uplink_ifname then
+		io.stderr:write("switchvlan: uplink socket unknown -- per-port VLAN left as it is\n")
+		return false
+	end
+
 	local members = M.dsa_members(sw, cfg, uplink_ifname)
+	local off = M.dsa_disabled(sw, cfg, uplink_ifname)
 
 	-- Every socket openUF is entitled to move: the modelmap's ports, minus the
 	-- uplink and anything unmappable. Anything outside this set is the user's
@@ -747,19 +815,27 @@ function M.dsa_apply(sw, cfg, st, uplink_ifname)
 	local lan_ports = as_list(cursor:get("network", lan_sec, "ports"))
 	local keep, dropped = {}, false
 	for _, ifname in ipairs(lan_ports) do
-		if assigned[ifname] and managed[ifname] then
+		if (assigned[ifname] or off[ifname]) and managed[ifname] then
 			dropped = true
 		else
 			keep[#keep + 1] = ifname
 		end
 	end
-	-- ...and takes back any managed socket this push no longer assigns.
+	-- ...and takes back any managed socket this push no longer assigns. With
+	-- Port VLAN off (only disabled ports here) that is only what openUF itself
+	-- took out: a socket the user moved elsewhere stays theirs.
+	local ours = {}
+	for _, ifname in ipairs(as_list(st and st.dsa_brlan_ports)) do ours[ifname] = true end
+	local back = {}   -- sockets returning to br-lan
 	for _, p in ipairs((cfg and cfg.net and cfg.net.ports) or {}) do
 		local ifname = p.ifname
-		if ifname and managed[ifname] and not assigned[ifname] then
+		if ifname and managed[ifname] and not assigned[ifname] and not off[ifname]
+				and ((sw and sw.enabled) or ours[ifname]) then
 			local present = false
 			for _, k in ipairs(keep) do if k == ifname then present = true end end
-			if not present then keep[#keep + 1] = ifname; dropped = true end
+			if not present then
+				keep[#keep + 1], back[#back + 1], dropped = ifname, ifname, true
+			end
 		end
 	end
 	if dropped or #keep ~= #lan_ports then
@@ -915,6 +991,12 @@ function M.dsa_apply(sw, cfg, st, uplink_ifname)
 	if not changed then return false end
 	cursor:commit("network")
 	M._exec("/etc/init.d/network reload 2>/dev/null")
+	-- A socket in no bridge is configured by nothing, so say it outright --
+	-- and only for one openUF took out, which it will also bring back up.
+	for _, ifname in ipairs(as_list(st and st.dsa_brlan_ports)) do
+		if off[ifname] then link_set(ifname, "down") end
+	end
+	for _, ifname in ipairs(back) do link_set(ifname, "up") end
 	-- After the commit, so tapped_sockets reads what was just written.
 	M.reconcile_mac_taps(cursor)
 	return true
@@ -1235,7 +1317,13 @@ function M.dsa_restore(st, cfg)
 	-- absent, which is what every board here uses anyway.
 	local lan_name = "br-" .. ((cfg and cfg.net and cfg.net.lan_name) or "lan")
 	local lan_sec  = find_lan_bridge(cursor, lan_name)
+	local back = {}
 	if lan_sec then
+		local here = {}
+		for _, ifname in ipairs(as_list(cursor:get("network", lan_sec, "ports"))) do here[ifname] = true end
+		for _, ifname in ipairs(orig) do
+			if not here[ifname] then back[#back + 1] = ifname end
+		end
 		cursor:set("network", lan_sec, "ports", orig)
 		changed = true
 	end
@@ -1244,6 +1332,7 @@ function M.dsa_restore(st, cfg)
 	if changed then
 		cursor:commit("network")
 		M._exec("/etc/init.d/network reload 2>/dev/null")
+		for _, ifname in ipairs(back) do link_set(ifname, "up") end
 		-- The overrides are gone, so the tap has nothing left to watch and
 		-- this tears the table down.
 		M.reconcile_mac_taps(cursor)
@@ -1279,7 +1368,7 @@ function M.restore(st, cfg)
 				removed = true
 			end
 		end)
-		st.swvlan_backup = nil
+		st.swvlan_backup, st.swvlan_stripped = nil, nil
 	end
 	if removed then
 		cursor:commit("network")

@@ -497,6 +497,7 @@ it `0644`; re-running `install.sh install` removes the world bits at once.
 | `guest_wlans`, `guest_authorized`, `guest_portal`, `guest_token`, `guest_selfrun`, `guest_vaps_down`, `guest_wg_ips` | Guest portal state (⚠️ lab-validated only). `guest_wlans`: the wlanconf ids of the guest WLANs while the controller has the portal on, replaced on every config push. `guest_authorized`: each MAC the controller sent `authorize-guest` for, with the time it arrived; `unauthorize-guest` removes it and disconnects the guest. This map is where each station's `authorized` on a portal WLAN comes from (`true` everywhere else), and it fills the `authorized` nft set. It holds at most 512 entries; past that the oldest goes, and the controller re-authorizes it on the next heartbeat if its guest record is still active. `guest_portal`: the guest WLANs' rules as translated (`chains`), whether the portal is on (`portal`), its URL and the guest WLANs' ids (`wlans`), present while any guest WLAN has rules. `guest_token`: generated once, then reported while the portal is on. `guest_selfrun`: `pass` or `off`, from `mgmt_cfg`'s `selfrun_guest_mode`. `guest_vaps_down`: the guest WLANs `off` took down, until the controller answers again. `guest_wg_ips`: the walled garden's domain entries as resolved, `{allowed = {name = {ip, …}}, restricted = …}` — kept so a reboot rebuilds the rules without waiting on DNS, and so a name that stops resolving keeps the addresses it had. See § Guest portal |
 | `sta_rates` | Each client's own WiFi Speed Limit from `rate-update` (`up`/`down` in kbps, `-1` = no limit that way), for clients associated to this AP only. A client's entry goes when it leaves or reconnects, as the firmware's per-station class does; the controller sends it again on every connect |
 | `swvlan_backup` | Original `ports` strings of the stock `switch_vlan` sections, snapshotted before per-port VLAN assignment first modifies them; used to restore them (see § 6) |
+| `swvlan_stripped` | The port tokens openUF has taken out of each stock `switch_vlan` section, so a port re-enabled or moved back returns without overwriting other edits to that section |
 | `ip_mode`, `static_ip`, `static_netmask`, `static_gateway`, `static_dns` | The last "IP Settings" push the device applied. A push it could not apply (libuci refused the commit, the kernel refused the address, or the model map names no `lan_cpueth`) is logged and not recorded, so the record always matches what runs. `ip_mode` is `"static"` or `"dhcp"`; the `static_*` fields are set only in static mode and cleared on a revert to DHCP. `static_dns` is an array in the controller's primary/secondary order. A static push writes `proto=static`, `ipaddr`, `netmask`, `gateway` and `dns` on the UCI `network.lan` interface and runs `/etc/init.d/network reload`, so netifd stops its own DHCP client and owns the address, route and resolver; a revert to DHCP sets `proto=dhcp`, removes those options and reloads. A push that already matches UCI writes nothing. If the board has no UCI binding or no `lan` interface (or `lan` is neither `dhcp` nor `static`), openUF falls back to live `ip addr`/`ip route` and a `resolv.conf` write on `lan_cpueth`'s bridge (the port itself when it has none), and a reboot discards that. In static mode the record is re-applied on every start (a read-and-compare on the UCI path), because the controller does not re-push it (a matching `cfgversion` gets a `noop` back, carrying no `system_cfg` at all) — the same reason `blocked_stas` and `led_enabled` are reconciled at startup. On DHCP, DNS is left to the lease |
 
 To reset to factory defaults:
@@ -581,6 +582,7 @@ Settings carried through from the controller:
 | Load balance (REST `radio_table[].loadbalance_enabled` + `maxsta`) | per-**radio** `wifi-device` `loadbalance_maxsta` (openUF's own option, no hostapd setting), deleted when off. openUF deauthenticates the most idle clients above it |
 | WiFi Blackout Schedule (Settings → WiFi → *WLAN*) | per-WLAN `wifi-iface` `openuf_schedule` (openUF's own option, the firmware's `d=HH:MM-HH:MM` on-times, space-separated), absent without a schedule. Enforced by openUF with `ip link set <bss> down/up`, not by hostapd options |
 | Per-port VLAN (Ports → *port* → Native VLAN) | swconfig `switch_vlan` sections named `openuf_swvlan<id>` — see below |
+| Port disabled (Ports → *port* → Disable) | `switch.port.<n>.status=disabled`, with or without Port VLAN — see [Disabled ports](#disabled-ports) |
 
 **Channel width is clamped to the hardware.** openUF presents itself as a
 U6-InWall (802.11ax) whatever the host radios really are, so a controller will
@@ -926,6 +928,17 @@ back verbatim and returns the sockets from the VLAN bridges.
 > then has it unticked receives a `system_cfg` with no `switch.*` keys at all rather than
 > the gates set to `disabled`. openUF treats that as off only while it holds a ledger, so
 > there is something to undo.
+
+#### Disabled ports
+
+- **swconfig:** the port is taken out of every `switch_vlan` section, so it passes nothing.
+  Its link stays up (the firmware switches the PHY off; OpenWrt's switch drivers offer no
+  such setting). A board with no `switch_vlan` sections is not touched.
+- **DSA:** the socket leaves `br-lan` and its VLAN bridge and its link is set down.
+- The uplink socket is never disabled, nor on DSA the AP's own interface
+  (`dev.conf.net.lan_cpueth`), and nothing changes while it cannot be told which
+  socket that is. A disabled socket stays disabled across reboots: **moving the uplink cable
+  into it takes the AP off the network** until the cable goes back into an enabled one.
 
 > **Reassigning a port does not re-address the device plugged into it.** Moving a socket
 > between bridges is invisible to the attached host: its link never drops, so it keeps the

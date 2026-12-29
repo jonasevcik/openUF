@@ -2072,9 +2072,11 @@ function M.build_json(st, cfg, ufhw)
 				local port_vlan = sock_bridge
 					and tonumber(sock_bridge:match("^br%-openuf(%d+)$")) or nil
 				if port_vlan == mgmt_vlan then port_vlan = nil end
-				entry.mac_table = arr(_filter_hosts(
+				-- A socket down and in no bridge (disabled) has no hosts to
+				-- fork `bridge fdb` for.
+				entry.mac_table = arr((sock_bridge or entry.up) and _filter_hosts(
 					M._sysinfo.mac_table, p.ifname, sock_bridge, allow_tap,
-					port_vlan, self_macs, station_macs))
+					port_vlan, self_macs, station_macs) or {})
 			end
 		end
 		port_table[#port_table + 1] = entry
@@ -4192,6 +4194,7 @@ end
 --   switch.port.2.pvid=20              -- the port's untagged/native VLAN
 --   switch.vlan.1.port.2.mode=tagged   -- the authoritative membership matrix:
 --   switch.vlan.2.port.2.mode=untagged -- untagged | tagged | exclude
+--   switch.port.2.status=disabled      -- port off; only ever sent when it is
 --
 -- Both gates sit at "disabled" in the baseline, so -- unlike
 -- wireless.<n>.mac_acl.* or radio.<n>.bcmc_l2_filter.status -- they are real
@@ -4270,9 +4273,13 @@ function M._parse_switch_system_cfg(sys_raw)
 	}
 	-- Keep only ports carrying an actual override. The name/opmode-only
 	-- entries are inventory for every registry port and mean nothing.
+	-- status=disabled is a port switched off in the controller; it comes with
+	-- both gates off, so it counts on its own (out.disabled).
 	for idx, p in pairs(ports) do
-		if p.pvid or next(p.vlans) then
-			out.ports[idx] = {pvid = tonumber(p.pvid), vlans = p.vlans}
+		local off = p.status == "disabled" or nil
+		if off or p.pvid or next(p.vlans) then
+			out.ports[idx] = {pvid = tonumber(p.pvid), vlans = p.vlans, disabled = off}
+			out.disabled = out.disabled or off
 		end
 	end
 	return out
@@ -4931,7 +4938,8 @@ function M.handle_response(json_str, st, cfg)
 					-- inside `type(sys_raw) == "string"`, never on a noop.
 					local had_applied = st.swvlan_backup ~= nil
 						or st.dsa_brlan_ports ~= nil
-					if (sw and not sw.enabled) or (sw == nil and had_applied) then
+					if (sw and not sw.enabled and not sw.disabled)
+						or (sw == nil and had_applied) then
 						-- Explicit disable: unticking the device-level "Port
 						-- VLAN" box keeps the switch.* block on the wire with
 						-- both gates at =disabled (confirmed live -- the

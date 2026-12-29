@@ -282,6 +282,208 @@ return {
 		end
 	},
 	{
+		-- The controller's "Disabled" port: switch.port.<n>.status=disabled with
+		-- both Port VLAN gates off (captured on 10.6.106).
+		name = "switchvlan: a disabled port leaves every VLAN, and comes back",
+		fn = function()
+			with_capture(function(cmds)
+				local u = swconfig_board()
+				switchvlan._uci = u.mock
+				local st = {}
+				local off = {enabled = false, disabled = true, vlans = {},
+					ports = {[2] = {disabled = true, vlans = {}}}}
+				assert_true(switchvlan.apply(off, CFG, st), "changed")
+				assert_eq(u.db.network.stock_vlan1.ports, "0t 2 3 4", "out of the stock VLAN")
+				assert_false(switchvlan.apply(off, CFG, st), "a repeated push changes nothing")
+				assert_eq(#cmds, 1, "one reload")
+				-- Re-enabled while a tagged SSID keeps apply() in play.
+				local on = {enabled = false, vlans = {}, ports = {}}
+				assert_true(switchvlan.apply(on, CFG, st, {20}, 5), "changed back")
+				assert_eq(u.db.network.stock_vlan1.ports, "0t 2 3 4 1", "what was taken is put back")
+				assert_nil(next(st.swvlan_stripped), "nothing left taken")
+			end)
+		end
+	},
+	{
+		-- An older openUF left only swvlan_backup behind: its strips are what
+		-- the backup has and the section lacks.
+		name = "switchvlan: a ledger from before swvlan_stripped still gets its ports back",
+		fn = function()
+			local cfg = {net = {lan_vlanid = 1, ports = {{idx = 1, uplink = true},
+				{idx = 2, swport = "lan1"}, {idx = 3, swport = "lan2"}}}, vlan = CFG.vlan}
+			with_capture(function()
+				local u = swconfig_board()
+				switchvlan._uci = u.mock
+				u.cursor:set("network", "stock_vlan1", "ports", "0t 2 3 4")   -- lan1 moved
+				local st = {swvlan_backup = {["1"] = "0t 1 2 3 4"}}
+				switchvlan.apply({enabled = false, disabled = true, vlans = {},
+					ports = {[3] = {disabled = true, vlans = {}}}}, cfg, st)
+				assert_eq(u.db.network.stock_vlan1.ports, "0t 3 4 1", "lan1 back, lan2 off")
+				-- and a later hand edit is not undone by the old backup
+				u.cursor:set("network", "stock_vlan1", "ports", "0t 3 1")
+				switchvlan.apply({enabled = false, vlans = {}, ports = {}}, cfg, st, {20}, 5)
+				assert_eq(u.db.network.stock_vlan1.ports, "0t 3 1 2", "4 stays out")
+			end)
+		end
+	},
+	{
+		-- With the uplink unknown no socket is openUF's to move, so nothing
+		-- may be half undone either.
+		name = "switchvlan/dsa: an unknown uplink changes nothing, VLAN filtering included",
+		fn = function()
+			with_ledger(function()
+				with_capture(function(cmds)
+					local u = dsa_board()
+					switchvlan._uci = u.mock
+					local st = {}
+					silently(function() switchvlan.apply(dsa_push(3, 10), DSA_CFG, st, nil, nil, "wan") end)
+					local n = #cmds
+					silently(function()
+						assert_false(switchvlan.apply({enabled = false, disabled = true, vlans = {},
+							ports = {[4] = {disabled = true, vlans = {}}}}, DSA_CFG, st, nil, nil, nil))
+					end)
+					assert_eq(u.db.network.openuf_brdev10.vlan_filtering, "1", "still VLAN-aware")
+					assert_eq(joined(u, "openuf_brdev10"), "wan.10,lan3", "still assigned")
+					assert_eq(#cmds, n, "nothing run")
+				end)
+			end)
+		end
+	},
+	{
+		name = "switchvlan: a hand edit to a stock VLAN survives later pushes",
+		fn = function()
+			with_capture(function()
+				local u = swconfig_board()
+				switchvlan._uci = u.mock
+				local st = {}
+				switchvlan.apply({enabled = false, disabled = true, vlans = {},
+					ports = {[2] = {disabled = true, vlans = {}}}}, CFG, st)
+				u.cursor:set("network", "stock_vlan1", "ports", "0t 2 3")
+				switchvlan.apply({enabled = false, vlans = {}, ports = {}}, CFG, st, {20}, 5)
+				assert_eq(u.db.network.stock_vlan1.ports, "0t 2 3 1",
+					"port 4 stays out, port 1 comes back")
+			end)
+		end
+	},
+	{
+		-- announce and the uplink lookup both go through this interface's bridge
+		name = "switchvlan/dsa: the AP's own interface is never disabled",
+		fn = function()
+			local cfg = {net = {lan_name = "lan", lan_cpueth = "lan2", lan_vlanid = 1,
+				ports = DSA_CFG.net.ports}}
+			with_ledger(function()
+				with_capture(function(cmds)
+					local u = dsa_board()
+					switchvlan._uci = u.mock
+					silently(function()
+						assert_false(switchvlan.apply({enabled = false, disabled = true, vlans = {},
+							ports = {[2] = {disabled = true, vlans = {}}}}, cfg, {}, nil, nil, "wan"))
+					end)
+					assert_eq(joined(u, "brlan"), "lan2,lan3,lan4,wan", "left alone")
+					assert_eq(#cmds, 0, "nothing run")
+				end)
+			end)
+		end
+	},
+	{
+		name = "switchvlan: a disabled port is left out of openUF's own VLAN sections",
+		fn = function()
+			with_capture(function()
+				local u = swconfig_board()
+				switchvlan._uci = u.mock
+				local sw = override()
+				sw.disabled, sw.ports[2].disabled = true, true
+				switchvlan.apply(sw, CFG, {})
+				assert_nil(u.db.network.openuf_swvlan20, "no member left for VLAN 20")
+				assert_eq(u.db.network.stock_vlan1.ports, "0t 2 3 4", "nor in VLAN 1")
+			end)
+		end
+	},
+	{
+		-- A momentarily empty ARL table must neither cut the uplink nor turn a
+		-- disabled socket back on.
+		name = "switchvlan: an unknown uplink holds the stock VLANs as they are",
+		fn = function()
+			local cfg = {net = {lan_vlanid = 1, ports = {{idx = 2, swport = "lan1"}}},
+				vlan = CFG.vlan}
+			with_capture(function(cmds)
+				local u = swconfig_board()
+				switchvlan._uci = u.mock
+				local st, off = {}, {enabled = false, disabled = true, vlans = {},
+					ports = {[2] = {disabled = true, vlans = {}}}}
+				silently(function() switchvlan.apply(off, cfg, st) end)
+				assert_eq(u.db.network.stock_vlan1.ports, "0t 1 2 3 4", "refused")
+				switchvlan.apply(off, cfg, st, nil, 4)
+				assert_eq(u.db.network.stock_vlan1.ports, "0t 2 3 4", "applied once known")
+				silently(function() assert_false(switchvlan.apply(off, cfg, st), "held") end)
+				assert_eq(u.db.network.stock_vlan1.ports, "0t 2 3 4", "still off")
+				assert_eq(#cmds, 1, "one reload")
+				switchvlan.apply(off, cfg, st, nil, 1)
+				assert_eq(u.db.network.stock_vlan1.ports, "0t 2 3 4 1",
+					"the uplink moved into it: never disabled")
+			end)
+		end
+	},
+	{
+		name = "switchvlan/dsa: a disabled socket leaves br-lan, goes down, and comes back",
+		fn = function()
+			with_ledger(function()
+				with_capture(function(cmds)
+					local u = dsa_board()
+					switchvlan._uci = u.mock
+					local st = {}
+					local off = {enabled = false, disabled = true, vlans = {},
+						ports = {[3] = {disabled = true, vlans = {}}}}
+					-- lan4 was taken out of br-lan by hand: not openUF's to move
+					u.cursor:set("network", "brlan", "ports", {"lan2", "lan3", "wan"})
+					silently(function() assert_true(switchvlan.apply(off, DSA_CFG, st, nil, nil, "wan"), "changed") end)
+					assert_eq(joined(u, "brlan"), "lan2,wan", "out of br-lan")
+					assert_eq(joined(u, "openuf_brdev10"), "wan.10", "in no VLAN bridge")
+					assert_contains(table.concat(cmds, "\n"), "ip link set dev lan3 down", "link down")
+					assert_nil(table.concat(cmds, "\n"):find("dev wan down", 1, true), "never the uplink")
+					assert_nil(table.concat(cmds, "\n"):find("dev lan2 down", 1, true), "nor an enabled socket")
+					local n = #cmds
+					assert_false(switchvlan.apply(off, DSA_CFG, st, nil, nil, "wan"), "steady")
+					assert_eq(#cmds, n, "nothing run again")
+					-- Re-enabled while Port VLAN stays off.
+					switchvlan.apply({enabled = false, disabled = true, vlans = {},
+						ports = {[2] = {disabled = true, vlans = {}}}}, DSA_CFG, st, nil, nil, "wan")
+					assert_eq(joined(u, "brlan"), "wan,lan3", "lan3 home, lan4 still the user's")
+					local all = table.concat(cmds, "\n")
+					assert_contains(all, "ip link set dev lan3 up", "and up again")
+					switchvlan.apply({enabled = false, disabled = true, vlans = {},
+						ports = {[4] = {disabled = true, vlans = {}},
+							[2] = {disabled = true, vlans = {}}}}, DSA_CFG, st, nil, nil, "wan")
+					assert_nil(table.concat(cmds, "\n"):find("lan4", 1, true),
+						"a socket openUF did not take out is never downed")
+					switchvlan.restore(st, DSA_CFG)
+					assert_eq(joined(u, "brlan"), "lan2,lan3,wan", "restored")
+					assert_contains(table.concat(cmds, "\n"), "ip link set dev lan2 up", "and up")
+				end)
+			end)
+		end
+	},
+	{
+		name = "switchvlan/dsa: a disabled socket is taken out of its VLAN bridge, the uplink never",
+		fn = function()
+			with_ledger(function()
+				with_capture(function()
+					local u = dsa_board()
+					switchvlan._uci = u.mock
+					local st = {}
+					local sw = dsa_push(3, 10)
+					silently(function() switchvlan.apply(sw, DSA_CFG, st, nil, nil, "wan") end)
+					assert_eq(joined(u, "openuf_brdev10"), "wan.10,lan3", "assigned")
+					sw.disabled, sw.ports[3].disabled = true, true
+					sw.ports[1] = {disabled = true, vlans = {}}
+					silently(function() switchvlan.apply(sw, DSA_CFG, st, nil, nil, "wan") end)
+					assert_eq(joined(u, "openuf_brdev10"), "wan.10", "out of the VLAN bridge")
+					assert_eq(joined(u, "brlan"), "lan2,lan4,wan", "and not home; wan stays")
+				end)
+			end)
+		end
+	},
+	{
 		name = "switchvlan: exclude drops a tagged stock membership even without a new untagged home",
 		fn = function()
 			-- "Block All" on a tagged VLAN: the port keeps its untagged home

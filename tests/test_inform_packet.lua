@@ -1198,6 +1198,37 @@ return {
 		end
 	},
 	{
+		-- Captured on 10.6.106: disabling a port adds this one line and leaves
+		-- both Port VLAN gates off.
+		name = "inform packet: a disabled port is read with Port VLAN off, and reaches apply",
+		fn = function()
+			local sys_cfg = "switch.status=disabled\nswitch.vlan.status=disabled\n"
+				.. "switch.port.1.name=Data\nswitch.port.1.opmode=switch\n"
+				.. "switch.port.2.name=Data\nswitch.port.2.opmode=switch\n"
+				.. "switch.port.2.status=disabled\n"
+			local sw = inform._parse_switch_system_cfg(sys_cfg)
+			assert_false(sw.enabled, "gates still off")
+			assert_true(sw.disabled, "but there is work to do")
+			assert_true(sw.ports[2].disabled, "port 2")
+			assert_nil(sw.ports[1], "port 1 is inventory")
+			assert_nil(inform._parse_switch_system_cfg("switch.status=disabled\n").disabled)
+
+			local st = sample_state()
+			local applied, restored
+			local orig = inform._switchvlan
+			inform._switchvlan = {
+				apply   = function(s) applied = s end,
+				restore = function() restored = true end,
+			}
+			local resp = ('{"_type":"setparam","system_cfg":"%s"}'):format((sys_cfg:gsub("\n", "\\n")))
+			local ok, err = pcall(inform.handle_response, resp, st, nil)
+			inform._switchvlan = orig
+			if not ok then error(err, 0) end
+			assert_true(applied ~= nil and applied.disabled, "applied")
+			assert_nil(restored, "not torn down")
+		end
+	},
+	{
 		name = "inform packet: _parse_switch_system_cfg returns nil when no switch block is sent",
 		fn = function()
 			assert_nil(inform._parse_switch_system_cfg("radio.1.phyname=radio0\n"),

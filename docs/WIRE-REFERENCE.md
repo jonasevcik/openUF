@@ -1742,6 +1742,11 @@ must not be renumbered: the controller stores a port's settings against it.
 **`untagged` | `tagged` | `exclude`**, which maps 1:1 onto swconfig's untagged/tagged/absent
 port membership.
 
+**A port disabled** adds one key, `switch.port.2.status=disabled`, with both gates left at
+`disabled` (10.6.106; REST `port_overrides[].forward="disabled"` with
+`tagged_vlan_mgmt="block_all"`). The firmware runs `swconfig dev <sw> port <n> set disable 1`
+(U7PG2 6.8.2 `ubntbox` strings).
+
 **A port reverted to default** simply drops the three per-port keys, and the blob returns
 byte-identical to the no-override state. Teardown is therefore expressible: absence means
 default (untagged on the management VLAN, all others tagged), the same convention used

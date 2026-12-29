@@ -107,6 +107,9 @@ M.FIELDS = {
 	-- every switch_vlan section openUF overwrote. Without it restore() has
 	-- nothing to put back and the board keeps openUF's VLAN config forever.
 	swvlan_backup             = "table",
+	-- What openUF has taken out of each stock switch_vlan section (vid ->
+	-- port tokens): a port re-enabled or moved home is put back from here.
+	swvlan_stripped           = "table",
 	-- The DSA counterpart: br-lan's port list exactly as the board shipped
 	-- it, before per-port VLAN moved any socket out of it. Same job, and the
 	-- same "only record of what to put back".
