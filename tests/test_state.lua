@@ -112,6 +112,47 @@ return {
 		end
 	},
 	{
+		-- Both writers of `adopted` write a key with it, so this is a damaged
+		-- file: with the well-known key it would inform as adopted for ever.
+		name = "state: load drops an adoption that has no authkey",
+		fn = function()
+			with_tmp(function()
+				local f = io.open(state._state_file, "w")
+				f:write('{"adopted":true,"cfgversion":"v1"}')
+				f:close()
+				local orig = io.stderr
+				state._warned_authkey = nil
+				io.stderr = {write = function() end}
+				local loaded = state.load()
+				io.stderr = orig
+				assert_eq(loaded.adopted, false)
+				assert_eq(loaded.cfgversion, "")
+			end)
+		end
+	},
+	{
+		name = "state: a bad key drops GCM with the adoption, and ledgers keep only strings",
+		fn = function()
+			with_tmp(function()
+				local f = io.open(state._state_file, "w")
+				f:write('{"adopted":true,"authkey":"aabb","use_gcm":true,'
+					.. '"swvlan_added":{"1":5,"2":"3t"}}')
+				f:close()
+				local orig = io.stderr
+				state._warned_authkey = nil
+				io.stderr = {write = function() end}
+				local loaded, damaged = state.load()
+				io.stderr = orig
+				assert_eq(loaded.use_gcm, false, "a reset device informs in CBC")
+				assert_eq(damaged, true)
+				assert_nil(loaded.swvlan_added["1"])
+				assert_eq(loaded.swvlan_added["2"], "3t")
+				state.save({authkey = DEFKEY, adopted = false})
+				assert_nil(select(2, state.load()), "a sound file is not damaged")
+			end)
+		end
+	},
+	{
 		name = "state: load preserves custom authkey when adopted=true",
 		fn = function()
 			with_tmp(function()

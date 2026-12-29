@@ -5723,6 +5723,38 @@ return {
 		end
 	},
 	{
+		-- A damaged file says nothing about the controller: tearing its WLANs
+		-- down for a typo would be a Forget nobody asked for.
+		name = "inform: _reload_if_changed keeps the running state when the file is damaged",
+		fn = function()
+			local path = inform._state._state_file
+			local forgot = 0
+			local orig_forget, orig_err = inform._forget_controller, io.stderr
+			inform._forget_controller = function() forgot = forgot + 1 end
+			local ok, err = pcall(function()
+				for _, bad in ipairs({"{not json", '{"adopted":true}',
+						'{"adopted":true,"authkey":"aabb"}'}) do
+					inform._state.save(sample_state({adopted = true, cfgversion = "v1"}))
+					local token = inform._state_mtime(path)
+					local st = sample_state({adopted = true, cfgversion = "v1"})
+					local f = assert(io.open(path, "w"))
+					f:write(bad)
+					f:close()
+					io.stderr = {write = function() end}
+					local new = inform._reload_if_changed(st, {config = {}}, token)
+					io.stderr = orig_err
+					assert_eq(st.adopted, true, bad)
+					assert_eq(st.cfgversion, "v1", bad)
+					assert_eq(new, inform._state_mtime(path), "read once, not every tick")
+				end
+			end)
+			inform._forget_controller, io.stderr = orig_forget, orig_err
+			os.remove(path)
+			assert_true(ok, tostring(err))
+			assert_eq(forgot, 0)
+		end
+	},
+	{
 		name = "inform: _reload_if_changed ignores this process's own state.save, not an external write",
 		fn = function()
 			-- Real file, real token: the token is the file's contents.

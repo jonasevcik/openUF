@@ -154,6 +154,8 @@ M.FIELDS = {
 
 -- Load state from disk. Missing file returns defaults. Applies security
 -- invariant: resets authkey if adopted == false.
+-- Second return: true when the file held something this could not use (not
+-- JSON, or a bad authkey), which is no sign the controller dropped the AP.
 function M.load()
 	local f = io.open(M._state_file, "r")
 	if not f then
@@ -173,7 +175,8 @@ function M.load()
 			io.stderr:write("state: " .. M._state_file .. " is not valid JSON -- "
 				.. "starting from defaults; the device will appear unadopted\n")
 		end
-		return defaults()
+		local st = defaults()
+		return st, raw:match("%S") ~= nil
 	end
 
 	local st = defaults()
@@ -195,14 +198,23 @@ function M.load()
 	st.blocked_stas = {}
 	for i, e in ipairs(entries) do st.blocked_stas[i] = e[2] end
 
+	for _, field in ipairs({"swvlan_backup", "swvlan_stripped", "swvlan_added"}) do
+		for k, v in pairs(st[field] or {}) do
+			if type(v) ~= "string" then st[field][k] = nil end
+		end
+	end
+
+	local damaged
 	-- A key that is not 32 hex digits encrypts nothing the controller can
 	-- read, and only an unadopted device can be given a new one.
-	if #st.authkey ~= 32 or st.authkey:find("[^0-9a-fA-F]") then
+	if #st.authkey ~= 32 or st.authkey:find("[^0-9a-fA-F]")
+			or (st.adopted and type(tbl.authkey) ~= "string") then
 		if M._warned_authkey ~= st.authkey then
 			M._warned_authkey = st.authkey
-			io.stderr:write("state: authkey is not 32 hex digits -- the device will appear unadopted\n")
+			io.stderr:write("state: authkey is missing or not 32 hex digits -- the device will appear unadopted\n")
 		end
-		st.adopted = false
+		st.adopted, st.use_gcm = false, false
+		damaged = true
 		-- or a re-adoption could keep it and answer noop instead of pushing
 		st.cfgversion = ""
 	end
@@ -212,7 +224,7 @@ function M.load()
 		st.authkey = M.DEFAULT_KEY
 	end
 
-	return st
+	return st, damaged
 end
 
 -- Save state to disk. Creates the parent directory only if the first write

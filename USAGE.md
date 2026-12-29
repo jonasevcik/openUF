@@ -461,10 +461,10 @@ stops recognising the device.
 It is written to a per-process `state.json.tmp.<pid>` and renamed into place
 only when the write and the close both succeeded, so a power cut or a full
 overlay never leaves a half-file behind: the save fails and the old file stays.
-That matters because a `state.json` that will not parse is read as "start from
-defaults" — the device comes back up unadopted, with the well-known key. If
-that ever happens it is announced on stderr rather than passed off as a fresh
-install.
+That matters because a `state.json` that will not parse, or has no 32-hex-digit authkey for
+an adopted device, is read at startup as "start from defaults": the device comes back up
+unadopted, with the well-known key, and says so on stderr. A running openUF ignores such a
+file instead, keeping what it has in memory (it is no Forget: the WLANs stay).
 
 The file holds the authkey, so it is `0600`, or `0660` with group `openuf` when
 `bootstrap_adopt_user` is set (that account reads it before `set-adopt` rewrites

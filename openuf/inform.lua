@@ -6395,7 +6395,10 @@ function M._reload_if_changed(st, cfg, last_mtime)
 	-- mac/hostname are read at M.run() startup (ip again every heartbeat)
 	-- and never persisted to state.json -- preserve them across the reload.
 	local mac, ip, hostname = st.mac, st.ip, st.hostname
-	local fresh = M._state.load()
+	local fresh, damaged = M._state.load()
+	-- A damaged file (load has said why) is no instruction from the
+	-- controller: keep running on what is in memory, WLANs and all.
+	if damaged then return mtime end
 	for k in pairs(st) do st[k] = nil end
 	for k, v in pairs(fresh) do st[k] = v end
 	st.mac, st.ip, st.hostname = mac, ip, hostname
