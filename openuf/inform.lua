@@ -5937,7 +5937,8 @@ end
 function M._stun_wake()
 	local c = M._stun_c
 	if not c then return false end
-	local ok, wake = pcall(M._stun.receive, c)
+	local ok, wake, warn = pcall(M._stun.receive, c)
+	if ok and warn then io.stderr:write("inform: stun: " .. warn .. "\n") end
 	return ok and wake == true
 end
 

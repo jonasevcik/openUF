@@ -58,9 +58,19 @@ function M.parse_url(url)
 	return host, port
 end
 
--- The firmware's Binding Request, byte for byte.
-function M.request()
-	return be16(T_BINDING_REQUEST) .. be16(8) .. string.rep(string.char(0), 16)
+-- 16 bytes nobody off the path can guess, or zeros where there is no source.
+function M.random_id()
+	local f = io.open("/dev/urandom", "rb")
+	local id = f and f:read(16)
+	if f then f:close() end
+	return id or string.rep(string.char(0), 16)
+end
+
+-- The firmware's Binding Request, byte for byte but for the transaction id:
+-- it sends zeros, openUF one per socket, so that a reply can be told from a
+-- forged one whatever address it comes from.
+function M.request(id)
+	return be16(T_BINDING_REQUEST) .. be16(8) .. (id or string.rep(string.char(0), 16))
 		.. be16(A_CHANGE_REQUEST) .. be16(4) .. string.rep(string.char(0), 4)
 end
 
@@ -97,6 +107,7 @@ function M.close(c)
 	-- c.ip, the last address the name resolved to, outlives the socket:
 	-- a re-initialised socket still has it to fall back on.
 	c.sock, c.mapped_ip, c.mapped_port = nil, nil, nil
+	c.id, c.peer, c.answered, c.stranger = nil, nil, nil, nil
 	c.next_send = nil
 end
 
@@ -120,7 +131,7 @@ function M.sync(c, url, active)
 		local ok, err2 = s:setsockname("*", 0)
 		if not ok then pcall(s.close, s) return nil, err2 end
 		s:settimeout(0)
-		c.sock = s
+		c.sock, c.id = s, M.random_id()
 	end
 	return true
 end
@@ -155,38 +166,57 @@ function M.send_due(c, now)
 		c.next_send = now + M.RETRY
 		return false, warn
 	end
-	local req = M.request()
+	local req = M.request(c.id)
 	local n, err = c.sock:sendto(req, ip, c.port)
 	if n ~= #req then
 		c.next_send = now + M.RETRY
 		return false, err
 	end
+	c.peer = ip
 	c.next_send = now + M.INTERVAL
 	return true, warn
 end
 
 -- Read what is queued. Returns wake: true when the controller asked for an
--- inform or this socket's mapped address changed.
+-- inform or this socket's mapped address changed. The firmware checks no
+-- sender; here a Binding Response must echo this socket's transaction id,
+-- and a connection request (which has none) must come from the address last
+-- sent to or from the one that last echoed it. The second return names the
+-- first stranger.
 function M.receive(c)
 	if not c.sock then return false end
-	local wake = false
+	local wake, warn = false, nil
 	for _ = 1, M.DRAIN do
-		local pkt, err = c.sock:receive()
+		local pkt, from = c.sock:receivefrom()
 		if not pkt then
+			local err = from
 			-- Anything but "nothing queued" ends this socket; sync opens a
 			-- new one on the next tick, as the firmware reinits.
 			if err ~= "timeout" then M.close(c) end
 			break
 		end
 		local kind, ip, port = M.parse(pkt)
-		if kind == "wake" then
+		local heard
+		if kind == "mapped" then
+			heard = c.id ~= nil and pkt:sub(5, 20) == c.id
+			if heard then c.answered = from end
+		else
+			heard = from ~= nil and (from == c.peer or from == c.answered)
+		end
+		if kind and not heard then
+			if c.peer and not c.stranger then
+				c.stranger = true
+				warn = "ignoring packets from " .. tostring(from)
+					.. " that do not answer " .. tostring(c.peer)
+			end
+		elseif kind == "wake" then
 			wake = true
 		elseif kind == "mapped" and (ip ~= c.mapped_ip or port ~= c.mapped_port) then
 			c.mapped_ip, c.mapped_port = ip, port
 			wake = true
 		end
 	end
-	return wake
+	return wake, warn
 end
 
 -- The inform's connect_request_ip and connect_request_port, or nil.

@@ -7426,9 +7426,9 @@ return {
 		fn = function()
 			local t = 0
 			local queue = {}
-			local stun_sock = {receive = function()
+			local stun_sock = {receivefrom = function()
 				local p = table.remove(queue, 1)
-				if p then return p end
+				if p then return p, "192.0.2.4", 3478 end
 				return nil, "timeout"
 			end}
 			local selects = {}
@@ -7445,7 +7445,7 @@ return {
 			local wake = string.char(0x88, 0x88) .. string.rep(string.char(0), 18)
 			local junk = string.char(0x01, 0x11) .. string.rep(string.char(0), 18)
 			inform._guest_server = nil
-			inform._stun_c = {sock = stun_sock}
+			inform._stun_c = {sock = stun_sock, peer = "192.0.2.4"}
 			local ok, err = pcall(function()
 				queue = {wake}
 				inform._idle(sock, 10)

@@ -23,6 +23,12 @@ end
 
 local WAKE = unhex("8888 0000" .. string.rep("00", 16))
 
+-- A response as the server sends it: with the request's transaction id.
+local function echo(pkt, sent)
+	if pkt:byte(1) ~= 1 or #sent.data < 20 then return pkt end
+	return pkt:sub(1, 4) .. sent.data:sub(5, 20) .. pkt:sub(21)
+end
+
 -- LuaSocket double: one UDP socket with a receive queue.
 local function fake_socket(opts)
 	opts = opts or {}
@@ -44,11 +50,16 @@ local function fake_socket(opts)
 			f.sent[#f.sent + 1] = {data = data, to = ip .. ":" .. port}
 			return #data
 		end
-		function s:receive()
+		function s:receivefrom()
 			local p = table.remove(f.queue, 1)
 			if p == nil then return nil, "timeout" end
-			if type(p) == "table" then return nil, p.err end
-			return p
+			if type(p) == "table" then
+				if p.err then return nil, p.err end
+				return echo(p.pkt, f.sent[#f.sent] or {data = ""}), p.from, 3478
+			end
+			-- from the server last sent to
+			local last = f.sent[#f.sent] or {to = "", data = ""}
+			return echo(p, last), last.to:match("^[^:]*"), 3478
 		end
 		function s:close() f.closed = f.closed + 1 end
 		return s
@@ -128,7 +139,7 @@ return {
 			assert_eq(f.timeout, 0, "non-blocking")
 			assert_true(stun.send_due(c, 100), "first send at once")
 			assert_eq(f.sent[1].to, "192.0.2.10:3478", "to the resolved server")
-			assert_eq(f.sent[1].data, stun.request(), "the request")
+			assert_eq(f.sent[1].data, stun.request(f.sent[1].data:sub(5, 20)), "the request")
 			assert_false(stun.send_due(c, 129), "not before 30 s")
 			assert_true(stun.send_due(c, 130), "at 30 s")
 			assert_eq(#f.sent, 2, "two sent")
@@ -226,6 +237,7 @@ return {
 			local f = fake_socket()
 			local c = stun.new(f)
 			stun.sync(c, "stun://192.0.2.4:3478/", true)
+			stun.send_due(c, 1)
 			assert_eq(stun.fields(c), nil, "nothing before a response")
 			assert_false(stun.receive(c), "nothing queued")
 			f.queue = {response("192.0.2.3", 41234)}
@@ -249,11 +261,72 @@ return {
 		end
 	},
 	{
+		-- A connection request is 20 guessable bytes: from anywhere else it
+		-- would let a neighbour drive informs, and a forged response would
+		-- rewrite the address the controller is told.
+		name = "stun: strangers are dropped and said once; a reply echoing the id is not one",
+		fn = function()
+			local f = fake_socket()
+			local c = stun.new(f)
+			stun.sync(c, "stun://192.0.2.4:3478/", true)
+			f.queue = {{pkt = WAKE, from = "192.0.2.4"}}
+			assert_false(stun.receive(c), "nothing sent yet, so nothing expected")
+			stun.send_due(c, 100)
+			local forged = {response("192.0.2.9", 1234), from = "192.0.2.66"}
+			-- a queued string gets the id put in; raw keeps the zeros
+			local raw = c.sock.receivefrom
+			c.sock.receivefrom = function()
+				c.sock.receivefrom = raw
+				return forged[1], forged.from, 3478
+			end
+			local wake, warn = stun.receive(c)
+			assert_false(wake)
+			assert_contains(warn, "192.0.2.66")
+			assert_eq(stun.fields(c), nil, "no mapping taken")
+			f.queue = {{pkt = WAKE, from = "192.0.2.66"}}
+			assert_false(stun.receive(c))
+			assert_eq(select(2, stun.receive(c)), nil, "said once")
+			-- a controller answering from another of its addresses
+			f.queue = {{pkt = response("192.0.2.3", 41234), from = "198.51.100.4"}}
+			assert_true(stun.receive(c), "the echoed id is enough")
+			f.queue = {{pkt = WAKE, from = "198.51.100.4"}}
+			assert_true(stun.receive(c), "and its wake is then heard")
+			f.queue = {{pkt = WAKE, from = "192.0.2.4"}}
+			assert_true(stun.receive(c), "as is the address sent to")
+			-- a new socket forgets who answered and may warn again
+			stun.sync(c, "stun://192.0.2.5:3478/", true)
+			stun.send_due(c, 200)
+			f.queue = {{pkt = WAKE, from = "198.51.100.4"}}
+			local wake2, warn2 = stun.receive(c)
+			assert_false(wake2)
+			assert_contains(warn2, "198.51.100.4")
+		end
+	},
+	{
+		name = "stun: each socket has its own random transaction id",
+		fn = function()
+			local f = fake_socket()
+			local c = stun.new(f)
+			stun.sync(c, "stun://192.0.2.4:3478/", true)
+			stun.send_due(c, 100)
+			stun.send_due(c, 130)
+			local first = f.sent[1].data:sub(5, 20)
+			assert_eq(#first, 16)
+			assert_true(first ~= string.rep(string.char(0), 16), "not the firmware's zeros")
+			assert_eq(f.sent[2].data:sub(5, 20), first, "kept for the socket")
+			stun.close(c)
+			stun.sync(c, "stun://192.0.2.4:3478/", true)
+			stun.send_due(c, 200)
+			assert_true(f.sent[3].data:sub(5, 20) ~= first, "a new socket, a new one")
+		end
+	},
+	{
 		name = "stun: a socket error, no URL or not managed closes it",
 		fn = function()
 			local f = fake_socket()
 			local c = stun.new(f)
 			stun.sync(c, "stun://192.0.2.4:3478/", true)
+			stun.send_due(c, 1)
 			f.queue = {response("192.0.2.3", 41234)}
 			stun.receive(c)
 			f.queue = {{err = "connection refused"}}

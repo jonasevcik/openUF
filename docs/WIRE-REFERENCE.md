@@ -2527,7 +2527,9 @@ rest zero (the simulator variant puts a MAC at offset 4).
   Binding Response is walked attribute by attribute, and a MAPPED-ADDRESS with family 1 (IPv4;
   family 2 is also accepted) that differs from the stored address is logged as "stun info
   changed", stored, and triggers an inform at once; a receive error re-initialises the socket.
-  Nothing checks the sender or the transaction id.
+  Nothing checks the sender or the transaction id. openUF sends a random id per socket and
+  takes a Binding Response only when it echoes it (the UCG Ultra does, 2026-12-29), and a
+  connection request only from the address it sent to or the one that echoed.
 - The inform carries `connect_request_ip` (`json_string`) and `connect_request_port`
   (`sprintf "%d"`, then `json_string`) while the stored port is non-zero.
 - Every send resolves the host again ("resolve url for STUN", through a DNS cache that honours
